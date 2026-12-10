@@ -247,7 +247,11 @@ impl Agent {
         if models.iter().any(|existing| existing == model) {
             return;
         }
-        let configured = self.configured_models.get();
+        let configured = self
+            .configured_models
+            .get()
+            .min(MAX_OFFERED_MODELS.saturating_sub(1))
+            .min(models.len());
         while models.len() >= MAX_OFFERED_MODELS && configured < models.len() {
             models.remove(configured);
         }
@@ -283,6 +287,9 @@ impl Agent {
                 .map_or_else(String::new, |switch| switch.plan()),
             providers: provider_catalogue(self.switch.as_deref()),
             allow_custom_models: self.allows_custom_models(),
+            configured_models: self
+                .allows_custom_models()
+                .then(|| self.configured_models.get()),
             tools: self.tools,
             version: crate::protocol::PROTOCOL_VERSION,
         }

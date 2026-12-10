@@ -1,11 +1,12 @@
 //! Adapter configuration: which compatible vendor, which endpoint, and which knobs.
 //!
-//! Three providers share this adapter because they share a protocol: `OpenAI`'s
-//! `chat/completions`, z.ai's GLM endpoint, and Inception Labs' Mercury endpoint all
-//! take the same request body and stream the same frames. What differs is the *vendor*
-//! — the host, the credential variable, the model ids, the output ceiling, and how the
-//! reasoning knob is spelled — so that is what [`Vendor`] names, and the rest of the
-//! crate reads it rather than branching on a provider string.
+//! Three built-in providers (`OpenAI`'s `chat/completions`, z.ai's GLM endpoint, and
+//! Inception Labs' Mercury endpoint) plus generic user-defined `openai-chat-completions`
+//! instances ([`Vendor::Compatible`]) share this adapter because they take the same request
+//! body and stream the same frames. What differs is the *vendor* — the host, the credential
+//! variable, the model ids, the output ceiling, and how the reasoning knob is spelled — so
+//! that is what [`Vendor`] names, and the rest of the crate reads it rather than branching on
+//! a provider string.
 
 use std::collections::BTreeSet;
 
@@ -513,8 +514,21 @@ impl OpenAiConfig {
     }
 
     /// Sets the provider instance label used in HTTP status error messages.
-    pub fn set_provider_label(&mut self, label: impl Into<String>) {
-        self.provider_label = Some(label.into());
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenAiError::InvalidConfig`] when `label` is empty, padded with whitespace, or
+    /// contains control characters.
+    pub fn set_provider_label(&mut self, label: impl Into<String>) -> Result<(), OpenAiError> {
+        let label = label.into();
+        if label.is_empty() || label != label.trim() || label.chars().any(char::is_control) {
+            return Err(OpenAiError::invalid_config(
+                "provider_label",
+                "must be non-empty, trimmed, and contain no control characters",
+            ));
+        }
+        self.provider_label = Some(label);
+        Ok(())
     }
 
     /// Returns the provider label used in HTTP status error messages.
@@ -523,6 +537,16 @@ impl OpenAiConfig {
         self.provider_label
             .as_deref()
             .unwrap_or_else(|| self.vendor.as_str())
+    }
+
+    /// Returns the provider label as a [`std::borrow::Cow`], borrowing built-in vendor names
+    /// without allocating.
+    #[must_use]
+    pub(crate) fn provider_label_cow(&self) -> std::borrow::Cow<'static, str> {
+        self.provider_label.as_ref().map_or_else(
+            || std::borrow::Cow::Borrowed(self.vendor.as_str()),
+            |label| std::borrow::Cow::Owned(label.clone()),
+        )
     }
 
     /// Controls whether streaming chat-completions requests send `stream_options.include_usage`.
@@ -959,8 +983,11 @@ impl OpenAiConfig {
 
     /// Returns the configured reasoning effort, defaulting to `Medium` when absent.
     #[must_use]
-    pub fn reasoning_effort(&self) -> ReasoningEffort {
-        self.reasoning_effort.unwrap_or(ReasoningEffort::Medium)
+    pub const fn reasoning_effort(&self) -> ReasoningEffort {
+        match self.reasoning_effort {
+            Some(effort) => effort,
+            None => ReasoningEffort::Medium,
+        }
     }
 
     /// Returns the explicitly configured reasoning effort, or `None` when unset.
@@ -1030,37 +1057,64 @@ impl OpenAiConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`OpenAiError::InvalidConfig`] when `base_url` is empty.
+    /// Returns [`OpenAiError::InvalidConfig`] when `base_url` is not an absolute `http://` or
+    /// `https://` URL with a non-empty host, no embedded credentials, and no query or fragment.
     pub fn set_base_url(&mut self, base_url: impl Into<String>) -> Result<(), OpenAiError> {
         let base_url = base_url.into();
-        if base_url.trim().is_empty() {
-            return Err(OpenAiError::invalid_config("base_url", "must not be empty"));
+        if !valid_base_url(&base_url) {
+            return Err(OpenAiError::invalid_config(
+                "base_url",
+                "must be an absolute http:// or https:// URL with a non-empty host, \
+                 no credentials, and no query or fragment",
+            ));
         }
         self.base_url = base_url;
         Ok(())
     }
 }
 
-/// Returns `true` when `base_url` is an absolute `http://` or `https://` URL with a non-empty
-/// host and no whitespace or ASCII control characters.
-#[must_use]
-pub fn valid_base_url(base_url: &str) -> bool {
+/// Parses `base_url` as an absolute `http://` or `https://` URL with a non-empty host, no
+/// embedded userinfo, no backslashes, and no whitespace or control characters.
+fn parse_base_url(base_url: &str) -> Option<reqwest::Url> {
     if base_url.is_empty()
         || base_url != base_url.trim()
         || base_url
             .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
     {
-        return false;
+        return None;
     }
-    let Some(rest) = base_url
+    let rest = base_url
         .strip_prefix("http://")
-        .or_else(|| base_url.strip_prefix("https://"))
-    else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or_default();
-    !authority.is_empty()
+        .or_else(|| base_url.strip_prefix("https://"))?;
+    // WHATWG URL parsing normalizes extra leading slashes (`http:///v1` -> `http://v1/`), so
+    // reject an empty authority before delegating to `Url::parse`.
+    if rest.starts_with('/') {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(base_url).ok()?;
+    (matches!(parsed.scheme(), "http" | "https")
+        && parsed.has_host()
+        && parsed.username().is_empty()
+        && parsed.password().is_none())
+    .then_some(parsed)
+}
+
+/// Returns `true` when `base_url` is an absolute `http://` or `https://` URL with a non-empty
+/// host, no embedded userinfo, no query or fragment, no backslashes, and no whitespace or
+/// control characters.
+#[must_use]
+pub fn valid_base_url(base_url: &str) -> bool {
+    parse_base_url(base_url)
+        .is_some_and(|parsed| parsed.query().is_none() && parsed.fragment().is_none())
+}
+
+/// Returns `true` when `base_url` is an absolute `http://` or `https://` URL accepted by
+/// [`crate::OpenAiLlm::new`] for built-in vendors (same authority/credential rules as
+/// [`valid_base_url`], while keeping query-bearing gateway URLs constructible for evidence checks).
+#[must_use]
+pub fn valid_builtin_base_url(base_url: &str) -> bool {
+    parse_base_url(base_url).is_some_and(|parsed| parsed.fragment().is_none())
 }
 
 /// Returns `true` when `name` names an authentication or transport-owned HTTP header that custom
@@ -1076,8 +1130,16 @@ pub fn is_forbidden_extra_header(name: &str) -> bool {
             | "content-type"
             | "content-length"
             | "accept"
+            | "accept-encoding"
+            | "content-encoding"
             | "transfer-encoding"
             | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "upgrade"
+            | "te"
+            | "expect"
+            | "trailer"
             | "chatgpt-account-id"
             | "session-id"
     )
@@ -1121,11 +1183,14 @@ pub fn validate_extra_headers(headers: &[(String, String)]) -> Result<(), OpenAi
             ));
         }
         if value.len() > MAX_HEADER_VALUE_BYTES
+            || !value
+                .bytes()
+                .all(|byte| byte == b'\t' || (0x20..=0x7e).contains(&byte))
             || reqwest::header::HeaderValue::from_str(value).is_err()
         {
             return Err(OpenAiError::invalid_config(
                 "headers",
-                "header value must be at most 1024 bytes of valid HTTP header syntax",
+                "header value must be at most 1024 bytes of visible ASCII or tab characters",
             ));
         }
     }

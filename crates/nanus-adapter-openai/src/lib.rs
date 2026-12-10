@@ -1,17 +1,18 @@
 //! # nanus-adapter-openai
 //!
-//! The `OpenAI`-compatible model adapter: `OpenAI`'s own API, z.ai's GLM API, and Inception
-//! Labs' Mercury API over the `chat/completions` protocol.
+//! The `OpenAI`-compatible model adapter: `OpenAI`'s own API, z.ai's GLM API, Inception
+//! Labs' Mercury API, and generic user-defined `openai-chat-completions` instances
+//! ([`Vendor::Compatible`]) over the `chat/completions` protocol.
 //!
-//! ## Why one crate serves three providers
+//! ## Why one crate serves compatible providers
 //!
-//! `OpenAI`'s chat-completions protocol is a de facto standard, and z.ai and Inception
-//! implement it: the request body, the tool-call envelope, the server-sent-events framing, and
-//! the usage object are the same shape for all three. What differs is a handful of documented
-//! facts — the host, the credential variable, the model ids, the output ceiling, and how
-//! reasoning is requested — and those are collected in [`Vendor`] rather than being spread
-//! through the code as `if provider == ...`. A fourth compatible provider is one more entry in
-//! that enum.
+//! `OpenAI`'s chat-completions protocol is a de facto standard, and z.ai, Inception, and
+//! generic compatible servers implement it: the request body, the tool-call envelope, the
+//! server-sent-events framing, and the usage object are the same shape across all of them.
+//! What differs is a handful of documented facts — the host, the credential variable, the
+//! model ids, the output ceiling, and how reasoning is requested — and those are collected
+//! in [`Vendor`] rather than being spread through the code as `if provider == ...`. Another
+//! compiled-in compatible provider is one more entry in that enum.
 //!
 //! `DeepSeek` has its own adapter despite also being compatible, because its
 //! requirements are its own: it needs an earlier turn's `reasoning_content` replayed
@@ -229,7 +230,12 @@ impl OpenAiLlm {
     /// Returns [`OpenAiError::Client`] when the underlying HTTP client cannot be
     /// constructed, or `UnsupportedProtocol` when an exact policy conflicts with its endpoint.
     pub fn new(config: OpenAiConfig) -> Result<Self, OpenAiError> {
-        if !valid_base_url(config.base_url()) {
+        let base_ok = if config.vendor() == Vendor::Compatible {
+            valid_base_url(config.base_url())
+        } else {
+            config::valid_builtin_base_url(config.base_url())
+        };
+        if !base_ok {
             return Err(OpenAiError::invalid_config(
                 "base_url",
                 "must be an absolute http:// or https:// URL with a non-empty host",
@@ -520,7 +526,7 @@ impl OpenAiLlm {
             account_id: self.config.account_id().map(str::to_owned),
             source: self.bearer.clone(),
             host: self.config.base_url().to_owned(),
-            provider: std::borrow::Cow::Owned(self.config.provider_label().to_owned()),
+            provider: self.config.provider_label_cow(),
             extra_headers: self.config.extra_headers().to_vec(),
             limits: self.config.response_limits(),
             session,
@@ -547,6 +553,34 @@ struct Transport {
     /// The `session-id` header, on a path whose cache routing follows it; see
     /// [`CachePath::session_header`]. Settled with the body, so a prepared call cannot drift.
     session: Option<String>,
+}
+
+/// Attaches validated custom HTTP headers with `sensitive = true` so their values are redacted
+/// from HTTP-client and transport debug logs as defense in depth.
+fn attach_extra_headers(
+    mut request: reqwest::RequestBuilder,
+    extra_headers: &[(String, String)],
+) -> Result<reqwest::RequestBuilder, String> {
+    for (name, value) in extra_headers {
+        let header_name =
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                OpenAiError::invalid_config(
+                    "headers",
+                    "header name must be 1..=128 bytes of valid HTTP header syntax",
+                )
+                .to_string()
+            })?;
+        let mut header_value = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+            OpenAiError::invalid_config(
+                "headers",
+                "header value must be at most 1024 bytes of visible ASCII or tab characters",
+            )
+            .to_string()
+        })?;
+        header_value.set_sensitive(true);
+        request = request.header(header_name, header_value);
+    }
+    Ok(request)
 }
 
 /// Sends exactly `body` over `transport` and decodes the answer with `decoder`.
@@ -586,9 +620,7 @@ fn send(transport: Transport, body: String, decoder: Decoder) -> LlmStream {
         if !token.trim().is_empty() {
             sent = sent.bearer_auth(&token);
         }
-        for (name, value) in &extra_headers {
-            sent = sent.header(name.as_str(), value.as_str());
-        }
+        sent = attach_extra_headers(sent, &extra_headers)?;
         sent = sent.body(body);
         if let Some(account) = account {
             sent = sent.header("chatgpt-account-id", account);

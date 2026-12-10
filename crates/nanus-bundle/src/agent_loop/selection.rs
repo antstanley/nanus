@@ -32,7 +32,7 @@ enum PendingEffort {
 enum PendingContextBudget {
     #[default]
     Unchanged,
-    Set(Option<u32>),
+    Set(Option<core::num::NonZeroU32>),
 }
 
 /// A step's hold on the selection; setters queue until the last one is dropped.
@@ -80,7 +80,7 @@ impl Selection {
         true
     }
 
-    pub(super) fn context_budget(&self, budget: Option<u32>) -> bool {
+    pub(super) fn context_budget(&self, budget: Option<core::num::NonZeroU32>) -> bool {
         if self.holds.get() == 0 {
             self.changed();
             return false;

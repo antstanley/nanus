@@ -763,7 +763,7 @@ lie. `PermissionPreset` and its three names are in
 A model is chosen by configuration and can be changed without restarting: `Alt+P` moves to the
 next one the agent offers, `/model` opens a selector listing every id the agent offers, and
 `/model <id>` names one directly. The title bar says which model is answering. The list comes
-from the agent's handshake rather than from the interface, because which models exist is a decision of the composition — an interface that cycled a list of its own would offer models the agent refuses. For built-in providers the agent refuses an id it does not offer with a sentence naming the ones it does; for custom `openai-chat-completions` instances (`allow_custom_models = true`), `/model <id>` accepts any valid model id directly while `Alt+P` and `/model` cycle the offered list. A session that offers nothing to switch to, which is every recording, says so rather than drawing a list nobody would honour.
+from the agent's handshake rather than from the interface, because which models exist is a decision of the composition — an interface that cycled a list of its own would offer models the agent refuses. For built-in providers the agent refuses an id it does not offer with a sentence naming the ones it does; for custom `openai-chat-completions` instances (`allow_custom_models = true`), `/model <id>` accepts any valid model id directly while `Alt+P` cycles the offered list and `/model` opens the selector. A session that offers nothing to switch to, which is every recording, says so rather than drawing a list nobody would honour.
 
 **The selector is where the ids are read.** `Alt+P` cycles blind — a reader presses it until the
 title bar happens to name what they wanted — so `/model` opens a dialog instead: one row per

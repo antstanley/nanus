@@ -377,7 +377,7 @@ pub struct AgentRunner {
     model_context: bool,
     /// Per-instance prompt budget override (for example `[providers.<name>].context_budget`),
     /// queued behind step holds alongside adapter/model/effort changes.
-    context_budget_override: core::cell::Cell<Option<u32>>,
+    context_budget_override: core::cell::Cell<Option<core::num::NonZeroU32>>,
     /// The working target a host named for managed requests, or `None` for the default.
     ///
     /// Read through [`working_target`](nanus_domain::context::managed::working_target) with the
@@ -627,7 +627,7 @@ impl AgentRunner {
     #[must_use]
     pub fn context_budget(&self) -> u32 {
         if let Some(budget) = self.context_budget_override.get() {
-            return budget;
+            return budget.get();
         }
         self.model_limits()
             .and_then(|caps| caps.context_window_tokens)
@@ -635,7 +635,7 @@ impl AgentRunner {
     }
 
     /// Replaces the per-provider prompt budget override; queued across held steps.
-    pub fn set_context_budget(&self, budget: Option<u32>) {
+    pub fn set_context_budget(&self, budget: Option<core::num::NonZeroU32>) {
         if !self.selection.context_budget(budget) {
             self.context_budget_override.set(budget);
         }
@@ -655,7 +655,7 @@ impl AgentRunner {
     /// to three characters a token than four, and for the tool schemas sent outside the count.
     pub fn prompt_budget(&self) -> u32 {
         if let Some(budget) = self.context_budget_override.get() {
-            return budget;
+            return budget.get();
         }
         let Some(caps) = self.model_limits() else {
             return self.config.context_budget;

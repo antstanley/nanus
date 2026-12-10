@@ -790,8 +790,23 @@ X-Title = "nanus"
 
     let out = dir.path().join("roundtrip.toml");
     loaded.save_to(&out).expect("save");
+    let saved_toml = std::fs::read_to_string(&out).expect("read saved");
+    assert!(
+        !saved_toml.contains("stream_usage = true"),
+        "default stream_usage = true is omitted on save:\n{saved_toml}"
+    );
     let reloaded = NanusConfig::load(Some(&out)).expect("reload");
     assert_eq!(reloaded, loaded);
+
+    let default_out = dir.path().join("default.toml");
+    NanusConfig::default()
+        .save_to(&default_out)
+        .expect("save default");
+    let default_toml = std::fs::read_to_string(&default_out).expect("read default");
+    assert!(
+        !default_toml.contains("[providers"),
+        "default config omits empty providers map:\n{default_toml}"
+    );
 }
 
 #[test]
@@ -814,9 +829,10 @@ fn custom_provider_missing_or_unknown_type_or_base_url_is_refused() {
     for (label, doc) in cases {
         let path = dir.path().join(format!("{}.toml", label.replace(' ', "_")));
         std::fs::write(&path, doc).expect("seed");
+        let err = NanusConfig::load(Some(&path)).expect_err("must fail deserialization");
         assert!(
-            NanusConfig::load(Some(&path)).is_err(),
-            "{label} must fail deserialization"
+            matches!(err, nanus_adapter_config::ConfigError::Invalid { .. }),
+            "{label} must fail with ConfigError::Invalid, got {err:?}"
         );
     }
 }
@@ -854,4 +870,10 @@ X-Custom-Tag = "contains-secret-word-value"
         rendered.contains("X-Custom-Tag"),
         "header names stay visible for diagnostics: {rendered}"
     );
+
+    let saved = dir.path().join("saved.toml");
+    config.save_to(&saved).expect("save");
+    let saved_toml = std::fs::read_to_string(&saved).expect("read saved");
+    assert!(!saved_toml.contains("sk-should-be-ignored"), "{saved_toml}");
+    assert!(!saved_toml.contains("api_key"), "{saved_toml}");
 }

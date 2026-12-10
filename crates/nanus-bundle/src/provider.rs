@@ -540,7 +540,7 @@ pub fn custom_credential_env(account: &str) -> String {
 }
 
 /// Returns `true` when `id` is a trimmed, non-empty model id within [`MAX_MODEL_ID_BYTES`] and
-/// free of ASCII control characters.
+/// free of control characters.
 #[must_use]
 pub fn valid_model_id(id: &str) -> bool {
     !id.is_empty()
@@ -560,15 +560,17 @@ pub fn valid_model_id(id: &str) -> bool {
 pub fn validate_custom_providers(
     providers: &BTreeMap<String, CustomProviderConfig>,
 ) -> Result<(), BundleError> {
-    let builtin_envs: BTreeMap<&'static str, &'static str> = Provider::ALL
-        .iter()
-        .flat_map(|provider| {
-            provider
-                .accounts()
-                .into_iter()
-                .filter_map(|(account, env)| env.map(|var| (var, account)))
-        })
-        .collect();
+    let mut builtin_envs: BTreeMap<String, &'static str> = BTreeMap::new();
+    for provider in Provider::ALL {
+        for (account, env) in provider.accounts() {
+            // `EnvBackend` derives a variable for every account, including OAuth plans such as
+            // `openai:subscription`, so reserve both the derived and explicit spellings.
+            builtin_envs.insert(EnvBackend::variable(account), account);
+            if let Some(var) = env {
+                builtin_envs.insert(var.to_owned(), account);
+            }
+        }
+    }
     let mut custom_envs: BTreeMap<String, &str> = BTreeMap::new();
     for (name, instance) in providers {
         validate_custom_name(name, &builtin_envs, &mut custom_envs)?;
@@ -580,7 +582,7 @@ pub fn validate_custom_providers(
 /// Validates one custom provider name and checks its derived environment variable for collisions.
 fn validate_custom_name<'a>(
     name: &'a str,
-    builtin_envs: &BTreeMap<&'static str, &'static str>,
+    builtin_envs: &BTreeMap<String, &'static str>,
     custom_envs: &mut BTreeMap<String, &'a str>,
 ) -> Result<(), BundleError> {
     if Provider::parse(name).is_some() {
@@ -590,14 +592,16 @@ fn validate_custom_name<'a>(
     }
     if !valid_custom_provider_name(name) {
         return Err(BundleError::config(format!(
-            "providers.{name}: invalid provider name {name:?}; use 1..={MAX_CUSTOM_PROVIDER_NAME_BYTES} \
-             lowercase ASCII letters, digits, `-` or `_`, starting with a letter or digit"
+            "providers.{name}: invalid provider name {name:?}; use \
+             1..={MAX_CUSTOM_PROVIDER_NAME_BYTES} lowercase ASCII letters, digits, `-` or `_`, \
+             starting with a letter or digit"
         )));
     }
     let env = EnvBackend::variable(name);
     if let Some(account) = builtin_envs.get(env.as_str()) {
         return Err(BundleError::config(format!(
-            "providers.{name}: derived credential variable {env} collides with built-in account {account:?}"
+            "providers.{name}: derived credential variable {env} collides with \
+             built-in account {account:?}"
         )));
     }
     if let Some(other) = custom_envs.insert(env.clone(), name) {
@@ -671,18 +675,22 @@ fn validate_custom_headers(
     let Err(error) = nanus_adapter_openai::validate_extra_headers(&pairs) else {
         return Ok(());
     };
+    if pairs.len() > nanus_adapter_openai::MAX_EXTRA_HEADERS {
+        return Err(BundleError::config(format!(
+            "providers.{name}.headers: {error}"
+        )));
+    }
     let mut seen = BTreeSet::new();
-    let offending = pairs
-        .iter()
-        .find(|pair| {
-            nanus_adapter_openai::validate_extra_headers(core::slice::from_ref(*pair)).is_err()
-        })
-        .or_else(|| {
-            pairs
-                .iter()
-                .find(|(header, _)| !seen.insert(header.to_ascii_lowercase()))
-        })
-        .map(|(header, _)| header);
+    let offending = pairs.iter().find_map(|pair| {
+        let (header, _) = pair;
+        let invalid_alone =
+            nanus_adapter_openai::validate_extra_headers(core::slice::from_ref(pair)).is_err();
+        if invalid_alone || !seen.insert(header.to_ascii_lowercase()) {
+            Some(header)
+        } else {
+            None
+        }
+    });
     Err(BundleError::config(offending.map_or_else(
         || format!("providers.{name}.headers: {error}"),
         |header| format!("providers.{name}.headers: {header:?}: {error}"),
@@ -804,9 +812,9 @@ impl Selection {
             .base_url
             .clone()
             .unwrap_or_else(|| plan.endpoint.to_owned());
-        if !endpoint.starts_with("http") {
+        if !nanus_adapter_openai::valid_base_url(&endpoint) {
             return Err(BundleError::config(format!(
-                "the endpoint {endpoint:?} is not absolute"
+                "the endpoint {endpoint:?} is not an absolute http:// or https:// URL"
             )));
         }
         let model = config
@@ -1755,5 +1763,83 @@ mod tests {
         // And headers that break no rule resolve.
         let accepted = with_headers(&[("HTTP-Referer", "https://example.com"), ("X-Title", "n")]);
         assert!(Selection::resolve(&accepted).is_ok());
+
+        // Multi-fault: > 16 headers plus a forbidden header still reports a set-level refusal
+        // without misattributing it to the forbidden header.
+        let mut many_with_bad: Vec<(String, String)> = (0..nanus_adapter_openai::MAX_EXTRA_HEADERS)
+            .map(|index| (format!("X-Header-{index}"), String::from("ok")))
+            .collect();
+        many_with_bad.push((String::from("Authorization"), String::from("Bearer hidden")));
+        let many_refs: Vec<(&str, &str)> = many_with_bad
+            .iter()
+            .map(|(header, value)| (header.as_str(), value.as_str()))
+            .collect();
+        let error = Selection::resolve(&with_headers(&many_refs))
+            .expect_err("too many headers with bad entry refused")
+            .to_string();
+        assert!(error.contains("at most 16"), "{error}");
+        assert!(!error.contains("Authorization"), "{error}");
+        assert!(!error.contains("hidden"), "{error}");
+
+        // Multi-fault: a case-duplicate preceding an individually invalid header blames the
+        // duplicate header, not the later invalid one.
+        let dup_before_bad = with_headers(&[
+            ("X-Alpha", "1"),
+            ("x-alpha", "2"),
+            ("z-bad", "bad\nhidden-val"),
+        ]);
+        let error = Selection::resolve(&dup_before_bad)
+            .expect_err("duplicate before bad entry refused")
+            .to_string();
+        assert!(error.contains("duplicate"), "{error}");
+        assert!(error.contains("\"x-alpha\""), "{error}");
+        assert!(!error.contains("z-bad"), "{error}");
+        assert!(!error.contains("hidden-val"), "{error}");
+    }
+
+    #[test]
+    fn custom_provider_cannot_collide_with_oauth_derived_env_var_and_builtin_base_url_is_strict() {
+        for name in ["openai-subscription", "openai_subscription"] {
+            let mut config = NanusConfig {
+                provider: Some(name.to_owned()),
+                ..NanusConfig::default()
+            };
+            config.providers.insert(
+                name.to_owned(),
+                CustomProviderConfig {
+                    kind: nanus_adapter_config::CustomProviderKind::OpenAiChatCompletions,
+                    base_url: String::from("http://127.0.0.1:11434/v1"),
+                    model: Some(String::from("qwen3")),
+                    models: Vec::new(),
+                    max_tokens: None,
+                    context_budget: None,
+                    reasoning_effort: None,
+                    stream_usage: true,
+                    headers: BTreeMap::new(),
+                },
+            );
+            let error = Selection::resolve(&config)
+                .expect_err("OAuth derived env var collision must be refused")
+                .to_string();
+            assert!(error.contains("OPENAI_SUBSCRIPTION_API_KEY"), "{error}");
+            assert!(error.contains("openai:subscription"), "{error}");
+        }
+
+        // Built-in base_url override uses the same strict URL check.
+        for bad_url in [
+            "http:///v1",
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com/v1?x=1",
+        ] {
+            let config = NanusConfig {
+                provider: Some(String::from("openai")),
+                base_url: Some(bad_url.to_owned()),
+                ..NanusConfig::default()
+            };
+            assert!(
+                Selection::resolve(&config).is_err(),
+                "built-in base_url {bad_url:?} must be refused"
+            );
+        }
     }
 }

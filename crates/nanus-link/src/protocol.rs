@@ -1409,6 +1409,14 @@ pub struct AgentInfo {
     /// exact wire shape older peers expect.
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub allow_custom_models: bool,
+    /// Number of leading entries in [`AgentInfo::models`] that come from configuration rather than
+    /// dynamic `/model <id>` switches, so a reconnecting client evicts from the same boundary as
+    /// the server.
+    ///
+    /// Defaulted on the way in and omitted when absent (including for built-in providers), so
+    /// older peers decode cleanly and built-in handshakes remain byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_models: Option<usize>,
     /// How many tools the agent exposes.
     pub tools: usize,
     /// The link protocol version the agent speaks.
@@ -1569,6 +1577,7 @@ mod tests {
                 }],
             }],
             allow_custom_models: false,
+            configured_models: None,
             tools: 7,
             version: PROTOCOL_VERSION,
         }
@@ -2273,6 +2282,7 @@ mod tests {
                 plan: String::new(),
                 providers: Vec::new(),
                 allow_custom_models: false,
+                configured_models: None,
                 tools: 7,
                 version: 0,
             }))
@@ -2386,10 +2396,15 @@ mod tests {
             "{decoded:?}"
         );
 
-        // allow_custom_models == false is omitted from serialized JSON; true round-trips; absent decodes as false.
+        // allow_custom_models == false and configured_models == None are omitted from serialized
+        // JSON; custom values round-trip; absent decodes as false / None.
         let builtin_info_json = encode(&Frame::Ready(info())).expect("encode");
         assert!(
             !builtin_info_json.contains("allow_custom_models"),
+            "{builtin_info_json}"
+        );
+        assert!(
+            !builtin_info_json.contains("configured_models"),
             "{builtin_info_json}"
         );
         let builtin_changed_json = encode(&changed).expect("encode");
@@ -2399,11 +2414,16 @@ mod tests {
         );
         let custom_info = AgentInfo {
             allow_custom_models: true,
+            configured_models: Some(2),
             ..info()
         };
         let custom_info_json = encode(&Frame::Ready(custom_info.clone())).expect("encode");
         assert!(
             custom_info_json.contains(r#""allow_custom_models":true"#),
+            "{custom_info_json}"
+        );
+        assert!(
+            custom_info_json.contains(r#""configured_models":2"#),
             "{custom_info_json}"
         );
         assert_eq!(

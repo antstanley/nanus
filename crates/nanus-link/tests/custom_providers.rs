@@ -220,6 +220,15 @@ async fn exercise_credentials(
     assert!(harness.switch.has_credential("openrouter", None).await);
 }
 
+/// Panic-safe guard removing the test credential on drop if an assertion unwinds early.
+struct KeyCleanup<'a>(&'a NanusConfig);
+
+impl Drop for KeyCleanup<'_> {
+    fn drop(&mut self) {
+        let _ = forget_stored_key(self.0);
+    }
+}
+
 #[test]
 fn link_server_supports_custom_catalogue_keyless_switch_freeform_models_and_credentials() {
     let dir = temp_dir("full-flow");
@@ -231,6 +240,7 @@ fn link_server_supports_custom_catalogue_keyless_switch_freeform_models_and_cred
     let config = test_config(&workspace, &home);
     // What an interrupted run left in the platform store is not this run's starting state.
     let _ = forget_stored_key(&config);
+    let cleanup = KeyCleanup(&config);
     let pending = nanus_kernel::runtime::block_on(compose(&config)).expect("compose");
     let harness = pending.start().expect("start");
     let agent = Rc::new(Agent::new(&harness, &workspace));
@@ -294,6 +304,15 @@ fn link_server_supports_custom_catalogue_keyless_switch_freeform_models_and_cred
         assert_eq!(saved.provider.as_deref(), Some("ollama"));
 
         exercise_freeform_models(&agent, &home, &mut reader, &mut sender).await;
+
+        // A second client connecting after dynamic free-form switches learns the exact
+        // configured_models boundary (2) rather than mistaking all 64 entries for configured.
+        let second_client = Client::connect(&sock).await.expect("second client connect");
+        assert!(second_client.info().allow_custom_models);
+        assert_eq!(second_client.info().models.len(), MAX_OFFERED_MODELS);
+        assert_eq!(second_client.info().configured_models, Some(2));
+        drop(second_client);
+
         exercise_credentials(&harness, &mut reader, &mut sender).await;
 
         let _ = stop.send(());
@@ -304,7 +323,9 @@ fn link_server_supports_custom_catalogue_keyless_switch_freeform_models_and_cred
 
     harness.shutdown().expect("shutdown");
     // The key the agent filed is taken back out of whichever store took it, and the second
-    // attempt finds nothing: the test leaves no credential behind it.
+    // attempt finds nothing: the test leaves no credential behind it. Disarm the panic-safe
+    // drop guard only after asserting explicit cleanup.
+    std::mem::forget(cleanup);
     assert!(forget_stored_key(&config), "the filed key is removed");
     assert!(!forget_stored_key(&config), "and nothing is left to remove");
     let _ = std::fs::remove_dir_all(&dir);

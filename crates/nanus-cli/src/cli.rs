@@ -1876,8 +1876,8 @@ fn authorization_target(
         if config.providers.contains_key(provider) {
             if plan == DEFAULT_PLAN {
                 return Err(format!(
-                    "{provider}'s {DEFAULT_PLAN} plan is reached with a key, not an authorization: \
-                     run `nanus auth set {provider}`"
+                    "{provider}'s {DEFAULT_PLAN} plan is reached with an optional key, not an \
+                     authorization: run `nanus auth set {provider}`"
                 ));
             }
             return Err(format!(
@@ -1898,7 +1898,7 @@ fn authorization_target(
     }
     if config.providers.contains_key(asked) {
         return Err(format!(
-            "{asked} is reached with a key, not an authorization: run `nanus auth set {asked}`"
+            "{asked} is reached with an optional key, not an authorization: run `nanus auth set {asked}`"
         ));
     }
     let provider = Provider::parse(asked).ok_or_else(|| unknown_provider(asked, config))?;

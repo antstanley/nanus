@@ -14,7 +14,8 @@ use serde_json::json;
 
 use crate::{
     MAX_EXTRA_HEADERS, OpenAiConfig, OpenAiError, OpenAiLlm, Protocol, ProtocolPreference,
-    SystemCarrier, TailCarrier, Vendor,
+    SystemCarrier, TailCarrier, Vendor, attach_extra_headers, is_forbidden_extra_header,
+    valid_base_url,
 };
 
 fn compatible_config(model: &str, api_key: &str, base_url: &str) -> OpenAiConfig {
@@ -361,7 +362,7 @@ async fn keyless_compatible_omits_authorization_and_sends_custom_headers_and_lab
     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     let (base, server) = spawn_capture_server("HTTP/1.1 200 OK", sse);
     let mut config = compatible_config("qwen3-coder", "", &base);
-    config.set_provider_label("ollama");
+    config.set_provider_label("ollama").expect("label");
     config.set_stream_usage(false);
     config
         .set_extra_headers([
@@ -398,7 +399,7 @@ async fn keyless_compatible_omits_authorization_and_sends_custom_headers_and_lab
         r#"{"error":{"message":"bad token sk-live-secret-999"}}"#,
     );
     let mut keyed = compatible_config("qwen/qwen3-coder", "sk-live-secret-999", &err_base);
-    keyed.set_provider_label("openrouter");
+    keyed.set_provider_label("openrouter").expect("label");
     let keyed_llm = OpenAiLlm::new(keyed).expect("build");
     let err_events: Vec<LlmEvent> = keyed_llm
         .stream_chat(ChatRequest::new(
@@ -427,4 +428,139 @@ async fn keyless_compatible_omits_authorization_and_sends_custom_headers_and_lab
     );
     assert!(!err_msg.contains("sk-live-secret-999"), "{err_msg}");
     assert!(err_msg.contains("<redacted>"), "{err_msg}");
+}
+
+#[test]
+fn base_url_rejects_userinfo_query_fragment_and_malformed_authorities() {
+    let invalid = [
+        "https://user:sk-leaked@example.com/v1",
+        "https://user@example.com/v1",
+        "http://:8080/v1",
+        "http://?x=1",
+        "http://#frag",
+        "http://@",
+        "http://[::1/v1",
+        "http://host:99999/v1",
+        "http://\\evil.com/v1",
+        "https://example.com/v1?api-version=2024",
+        "https://example.com/v1#frag",
+    ];
+    for url in invalid {
+        assert!(!valid_base_url(url), "must refuse invalid base_url: {url}");
+        let mut cfg = compatible_config("m", "", "http://127.0.0.1:11434/v1");
+        assert!(
+            cfg.set_base_url(url).is_err(),
+            "set_base_url must refuse: {url}"
+        );
+        assert!(
+            OpenAiConfig::validate(&compatible_config("m", "", url)).is_err(),
+            "validate must refuse: {url}"
+        );
+    }
+
+    let valid = [
+        "http://127.0.0.1:11434/v1",
+        "http://[::1]:11434/v1",
+        "https://openrouter.ai/api/v1/",
+        "http://localhost:8000",
+    ];
+    for url in valid {
+        assert!(valid_base_url(url), "must accept valid base_url: {url}");
+        let mut cfg = compatible_config("m", "", "http://127.0.0.1:11434/v1");
+        cfg.set_base_url(url).expect("valid base_url accepted");
+    }
+}
+
+#[test]
+fn extra_headers_reject_non_ascii_obs_text_and_http2_framing_headers() {
+    let mut cfg = compatible_config("m", "", "http://127.0.0.1:11434/v1");
+    for bad_value in ["nanus\u{0085}next", "ok\u{009b}31m", "rtl\u{202e}x", "café"] {
+        assert!(
+            cfg.set_extra_headers([("X-Title".into(), bad_value.into())])
+                .is_err(),
+            "must reject non-ASCII/obs-text header value: {bad_value:?}"
+        );
+    }
+    for forbidden in [
+        "Upgrade",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "TE",
+        "Content-Encoding",
+        "Accept-Encoding",
+        "Expect",
+        "Trailer",
+    ] {
+        assert!(
+            is_forbidden_extra_header(forbidden),
+            "{forbidden} must be forbidden"
+        );
+        assert!(
+            cfg.set_extra_headers([(forbidden.into(), "value".into())])
+                .is_err(),
+            "{forbidden} must be refused by set_extra_headers"
+        );
+    }
+    // Empty and tabbed printable ASCII values remain accepted.
+    cfg.set_extra_headers([("X-Title".into(), "\tnanus-1.0".into())])
+        .expect("tab + visible ASCII accepted");
+    cfg.set_extra_headers([("X-Empty".into(), String::new())])
+        .expect("empty value accepted");
+}
+
+#[test]
+fn attach_extra_headers_marks_custom_header_values_sensitive() {
+    let client = reqwest::Client::new();
+    let builder = attach_extra_headers(
+        client.post("http://127.0.0.1:11434/v1/chat/completions"),
+        &[("X-Title".into(), "sentinel-header-val".into())],
+    )
+    .expect("attach");
+    let request = builder.build().expect("build request");
+    let header = request.headers().get("x-title").expect("x-title present");
+    assert!(
+        header.is_sensitive(),
+        "custom header must be marked sensitive"
+    );
+    let debug = format!("{:?}", request.headers());
+    assert!(
+        !debug.contains("sentinel-header-val"),
+        "HeaderMap Debug must redact custom header values: {debug}"
+    );
+}
+
+#[test]
+fn provider_label_rejects_empty_padded_or_control_and_borrows_builtin_vendor() {
+    let mut cfg = compatible_config("m", "", "http://127.0.0.1:11434/v1");
+    for bad in [
+        "",
+        "   ",
+        " ollama",
+        "ollama ",
+        "bad\nlabel",
+        "bad\u{009b}label",
+    ] {
+        assert!(
+            cfg.set_provider_label(bad).is_err(),
+            "must refuse provider label {bad:?}"
+        );
+    }
+    assert_eq!(cfg.provider_label(), "openai-chat-completions");
+    assert!(matches!(
+        cfg.provider_label_cow(),
+        std::borrow::Cow::Borrowed("openai-chat-completions")
+    ));
+    cfg.set_provider_label("ollama").expect("valid label");
+    assert_eq!(cfg.provider_label(), "ollama");
+    assert!(matches!(
+        cfg.provider_label_cow(),
+        std::borrow::Cow::Owned(ref label) if label == "ollama"
+    ));
+
+    let builtin = OpenAiConfig::new(Vendor::OpenAi, "gpt-5.4", "sk-test");
+    assert!(matches!(
+        builtin.provider_label_cow(),
+        std::borrow::Cow::Borrowed("openai")
+    ));
+    assert_eq!(builtin.reasoning_effort(), ReasoningEffort::Medium);
 }

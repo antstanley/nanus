@@ -752,8 +752,11 @@ impl ProviderSwitch {
         // model may not accept.
         self.runner.set_effort(None);
         // Per-instance prompt budget follows the provider switch, queued behind held steps.
-        self.runner
-            .set_context_budget(selection.instance_context_budget());
+        self.runner.set_context_budget(
+            selection
+                .instance_context_budget()
+                .and_then(core::num::NonZeroU32::new),
+        );
         *self.selection.borrow_mut() = selection;
         Ok(self.models())
     }
@@ -976,6 +979,9 @@ pub(crate) async fn resolve_credential(
         Ok(_) => Err(BundleError::credential(format!(
             "no credential for {account}: {hint}"
         ))),
+        // An unavailable platform store (for example a missing keychain binary) is not a
+        // refusal when credentials are optional and no fallback held a value.
+        Err(error) if !selection.requires_credential() && error.is_unavailable() => Ok(None),
         // The store failed rather than answering, so its own sentence is kept: a
         // locked keychain is a different problem from an unset key, and the fix is
         // different too.
@@ -1207,7 +1213,9 @@ fn build_custom_compatible(
         api_key,
         selection.endpoint(),
     );
-    adapter.set_provider_label(selection.provider_name());
+    adapter
+        .set_provider_label(selection.provider_name())
+        .map_err(|error| BundleError::config(error.to_string()))?;
     adapter.set_protocol(Protocol::ChatCompletions);
     adapter.set_stream_usage(selection.stream_usage());
     adapter
@@ -1463,7 +1471,10 @@ fn build_runner(
     } else {
         runner
     };
-    if let Some(budget) = selection.instance_context_budget() {
+    if let Some(budget) = selection
+        .instance_context_budget()
+        .and_then(core::num::NonZeroU32::new)
+    {
         runner.set_context_budget(Some(budget));
     }
     let runner = with_working_target(runner, config)?
@@ -2222,6 +2233,42 @@ mod tests {
         }
     }
 
+    /// A `SecretPort` reporting `Unavailable` (for example a missing platform keychain binary).
+    struct UnavailableSecrets;
+
+    impl SecretPort for UnavailableSecrets {
+        fn get<'a>(
+            &'a self,
+            _account: &'a str,
+        ) -> nanus_ports::LocalBoxFuture<'a, nanus_ports::SecretResult<Option<Secret>>> {
+            Box::pin(async {
+                Err(nanus_ports::SecretError::unavailable(
+                    "keychain",
+                    "security binary not found",
+                ))
+            })
+        }
+
+        fn set<'a>(
+            &'a self,
+            _account: &'a str,
+            _secret: &'a str,
+        ) -> nanus_ports::LocalBoxFuture<'a, nanus_ports::SecretResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn clear<'a>(
+            &'a self,
+            _account: &'a str,
+        ) -> nanus_ports::LocalBoxFuture<'a, nanus_ports::SecretResult<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn backend(&self) -> &'static str {
+            "unavailable"
+        }
+    }
+
     /// Helper building a custom `openai-chat-completions` instance definition.
     fn custom_instance(base_url: &str, model: &str) -> nanus_adapter_config::CustomProviderConfig {
         nanus_adapter_config::CustomProviderConfig {
@@ -2341,6 +2388,69 @@ mod tests {
     }
 
     #[test]
+    fn failed_switch_preserves_state_and_double_switch_on_hold_lands_on_final_budget() {
+        nanus_kernel::runtime::block_on(async {
+            let mut ollama = custom_instance("http://127.0.0.1:11434/v1", "qwen2.5-coder:32b");
+            ollama.context_budget = Some(32_000);
+            let mut openrouter = custom_instance("https://openrouter.ai/api/v1", "openai/gpt-4o");
+            openrouter.context_budget = Some(128_000);
+            let unbounded = custom_instance("http://127.0.0.1:8000/v1", "llama3");
+
+            let mut config = NanusConfig {
+                provider: Some(String::from("openrouter")),
+                ..NanusConfig::default()
+            };
+            config.providers.insert(String::from("ollama"), ollama);
+            config
+                .providers
+                .insert(String::from("openrouter"), openrouter);
+            config
+                .providers
+                .insert(String::from("unbounded"), unbounded);
+
+            let selection = Selection::resolve(&config).expect("openrouter resolves");
+            let secrets: SecretHandle = Rc::new(Box::new(NoSecrets));
+            let llm = build_adapter(&config, &selection, &secrets)
+                .await
+                .expect("openrouter llm");
+            let tools = ToolRegistryHandle::new(nanus_domain::ToolRegistry::new());
+            let clock = SystemClock::new().handle();
+            let runner = build_runner(&llm, &tools, &config, &selection, Path::new("/"), &clock)
+                .expect("runner");
+            let switch = ProviderSwitch {
+                config,
+                secrets,
+                runner: Rc::new(runner),
+                selection: core::cell::RefCell::new(selection),
+                outgoing: core::cell::RefCell::new(None),
+                selection_file: None,
+            };
+            assert_eq!(switch.runner.context_budget(), 128_000);
+
+            // A failed switch leaves the runner and selection untouched.
+            assert!(switch.switch("openrouter", Some("coding")).await.is_err());
+            assert_eq!(switch.selection_in_force().provider_name(), "openrouter");
+            assert_eq!(switch.runner.context_budget(), 128_000);
+
+            // Double-switching during a single hold (Some(32_000) -> None) lands on the final
+            // state atomically once the hold drops.
+            let held = switch.runner.hold_selection(true).expect("hold");
+            switch.switch("ollama", None).await.expect("queue ollama");
+            switch
+                .switch("unbounded", None)
+                .await
+                .expect("queue unbounded");
+            assert_eq!(switch.runner.context_budget(), 128_000);
+            drop(held);
+            assert_eq!(switch.selection_in_force().provider_name(), "unbounded");
+            assert_eq!(
+                switch.runner.context_budget(),
+                nanus_domain::DEFAULT_CONTEXT_BUDGET
+            );
+        });
+    }
+
+    #[test]
     fn a_secret_store_read_error_surfaces_for_custom_instances_and_marks_compose_unconfigured() {
         use futures::StreamExt as _;
 
@@ -2394,18 +2504,39 @@ mod tests {
         );
         let first = nanus_kernel::runtime::block_on(async { llm.stream_chat(req).next().await });
         assert!(
-            matches!(first, Some(LlmEvent::Error(ref msg)) if msg.contains("keychain locked for ollama")),
+            matches!(
+                first,
+                Some(LlmEvent::Error(ref msg)) if msg.contains("keychain locked for ollama")
+            ),
             "{first:?}"
         );
 
         // 4. ProviderSwitch::switch also returns Err(BundleError::Credential).
         let switched = nanus_kernel::runtime::block_on(harness.switch.switch("ollama", None));
         assert!(
-            matches!(switched, Err(BundleError::Credential(ref msg)) if msg.contains("keychain locked for ollama")),
+            matches!(
+                switched,
+                Err(BundleError::Credential(ref msg)) if msg.contains("keychain locked for ollama")
+            ),
             "{switched:?}"
         );
 
         harness.shutdown().expect("shutdown");
+
+        // 5. Contrast: SecretError::Unavailable (missing platform store binary, not a refusal)
+        // lets an optional-credential custom provider compose keyless while still failing a
+        // built-in provider that requires credentials.
+        let unavailable: SecretHandle = Rc::new(Box::new(UnavailableSecrets));
+        let optional =
+            nanus_kernel::runtime::block_on(resolve_credential(&unavailable, &selection));
+        assert!(matches!(optional, Ok(None)), "{optional:?}");
+        let builtin = Selection::default_for(Provider::DeepSeek);
+        let required = nanus_kernel::runtime::block_on(resolve_credential(&unavailable, &builtin));
+        assert!(
+            matches!(required, Err(BundleError::Credential(_))),
+            "{required:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&scratch);
     }
 

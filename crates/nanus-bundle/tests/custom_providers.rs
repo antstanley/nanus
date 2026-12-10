@@ -28,8 +28,10 @@ fn spawn_sse_server(answer: &str) -> (String, CapturedRequest, std::thread::Join
     let captured = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&captured);
     let sse = format!(
-        "data: {{\"id\":\"chatcmpl-1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n\
-         data: {{\"id\":\"chatcmpl-1\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+        "data: {{\"id\":\"chatcmpl-1\",\"choices\":[{{\"index\":0,\
+         \"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n\
+         data: {{\"id\":\"chatcmpl-1\",\"choices\":[{{\"index\":0,\
+         \"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
          data: [DONE]\n\n",
         serde_json::to_string(answer).expect("json string")
     );
@@ -69,7 +71,8 @@ fn spawn_sse_server(answer: &str) -> (String, CapturedRequest, std::thread::Join
                 *seen.lock().expect("lock") =
                     Some((headers, String::from_utf8_lossy(&body).into_owned()));
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{sse}",
                     sse.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
@@ -445,7 +448,8 @@ fn last_selection_round_trips_custom_instance_drops_base_url_and_refuses_removed
     let loaded = LastSelection::load(&dir).expect("load");
     assert_eq!(loaded, saved);
 
-    // Applying a remembered custom instance drops a top-level base_url that belonged to another provider.
+    // Applying a remembered custom instance drops a top-level base_url that belonged to another
+    // provider.
     let mut config = NanusConfig {
         provider: Some(String::from("openai")),
         base_url: Some(String::from("https://gateway.example/v1")),
@@ -475,20 +479,46 @@ fn last_selection_round_trips_custom_instance_drops_base_url_and_refuses_removed
 fn cache_audit_resolves_legacy_session_recorded_on_custom_provider() {
     use nanus_bundle::cache_audit::AuditRoutes as _;
 
+    let mut ollama = instance("http://127.0.0.1:11434/v1", Some("qwen2.5-coder:32b"));
+    ollama.context_budget = Some(48_000);
     let mut config = NanusConfig {
         provider: Some(String::from("ollama")),
         ..NanusConfig::default()
     };
-    config.providers.insert(
-        String::from("ollama"),
-        instance("http://127.0.0.1:11434/v1", Some("qwen2.5-coder:32b")),
-    );
+    config.providers.insert(String::from("ollama"), ollama);
 
     let session = Session::new(SessionId::new("custom-audit-session"), 0, "/workspace");
     let routes = audit_routes(&config, &session).expect("audit routes");
-    let resolved = routes.legacy(Some("qwen2.5-coder:32b"));
-    assert!(
-        resolved.is_ok(),
-        "legacy session on configured custom instance must resolve for cache audit: {resolved:?}"
+
+    let resolved = routes
+        .legacy(Some("qwen2.5-coder:32b"))
+        .expect("configured custom model resolves");
+    assert!(!resolved.is_empty());
+    assert_eq!(resolved[0].model(), "qwen2.5-coder:32b");
+    assert_eq!(resolved[0].context_budget(), 48_000);
+
+    // Free-form model ids fall back to the configured custom provider.
+    let freeform = routes
+        .legacy(Some("custom/freeform-model"))
+        .expect("free-form model resolves on configured custom provider");
+    assert!(!freeform.is_empty());
+    assert_eq!(freeform[0].model(), "custom/freeform-model");
+
+    // Managed context stays unsupported for custom instances.
+    let managed_id = nanus_domain::context::managed::SelectionIdentity {
+        provider: String::from("ollama"),
+        endpoint_digest: nanus_domain::context::managed::Digest::of(b"http://127.0.0.1:11434/v1"),
+        protocol: String::from("chat-completions"),
+        model: String::from("qwen2.5-coder:32b"),
+        effort: None,
+        epoch: 0,
+    };
+    let managed = routes
+        .managed(&managed_id)
+        .expect("custom route builds for managed audit");
+    assert!(!managed.is_empty());
+    assert_eq!(
+        managed[0].llm().managed_support("qwen2.5-coder:32b"),
+        nanus_ports::ManagedSupport::Unsupported
     );
 }

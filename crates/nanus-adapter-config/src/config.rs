@@ -1,6 +1,7 @@
 //! The one configuration schema, its defaults, its precedence, and its migrations.
 //!
-//! The schema is deliberately a single flat table: a partial file works because
+//! The schema is flat top-level keys plus optional `[providers.<name>]` tables for
+//! user-defined `openai-chat-completions` instances: a partial file works because
 //! every field defaults, and the file is the *only* durable configuration state.
 //! A credential is not part of it and never will be: it lives in the secret store
 //! `nanus auth` writes to, and this type has no field that could hold one.

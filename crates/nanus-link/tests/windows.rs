@@ -32,6 +32,7 @@ fn info(version: u32) -> AgentInfo {
         plan: String::new(),
         providers: Vec::new(),
         allow_custom_models: false,
+        configured_models: None,
         tools: 0,
         version,
     }

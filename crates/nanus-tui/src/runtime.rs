@@ -465,6 +465,12 @@ pub trait SessionSource {
         false
     }
 
+    /// Number of leading entries in [`Self::models`] that come from configuration rather than
+    /// dynamic `/model <id>` switches, when reported by the agent handshake.
+    fn configured_models(&self) -> Option<usize> {
+        None
+    }
+
     /// The effort steps each offered model takes, by model id, from the agent's handshake.
     ///
     /// Empty for a source with no agent, so the chooser offers the whole neutral scale no more
@@ -801,6 +807,8 @@ pub struct Remote {
     models: Vec<String>,
     /// Whether the active provider accepts arbitrary validated model ids via `/model <id>`.
     allow_custom_models: bool,
+    /// Number of leading entries in `models` from configuration, when reported by the agent.
+    configured_models: Option<usize>,
     /// The effort steps each offered model takes, by model id, from the handshake.
     model_efforts: Vec<(String, Vec<String>)>,
     /// The provider the agent reported, the plan in force, and the choices it offered.
@@ -875,6 +883,7 @@ impl Remote {
             model: Some(agent.model.clone()),
             models: agent.models.clone(),
             allow_custom_models: agent.allow_custom_models,
+            configured_models: agent.configured_models,
             model_efforts: agent
                 .model_efforts
                 .iter()
@@ -1005,6 +1014,10 @@ impl SessionSource for Remote {
 
     fn allow_custom_models(&self) -> bool {
         self.allow_custom_models
+    }
+
+    fn configured_models(&self) -> Option<usize> {
+        self.configured_models
     }
 
     fn model_efforts(&self) -> Vec<(String, Vec<String>)> {
@@ -1519,8 +1532,16 @@ fn view_of(source: &dyn SessionSource, preferences: &Preferences, no_color: bool
     view.label = source.label().map(str::to_owned);
     view.model = source.model().map(str::to_owned);
     view.models = source.models().to_vec();
-    view.configured_models = view.models.len();
     view.allow_custom_models = source.allow_custom_models();
+    view.configured_models = source.configured_models().unwrap_or_else(|| {
+        if view.allow_custom_models {
+            view.models
+                .len()
+                .min(nanus_link::MAX_OFFERED_MODELS.saturating_sub(1))
+        } else {
+            view.models.len()
+        }
+    });
     view.model_efforts = source.model_efforts().into_iter().collect();
     view.refresh_effort_levels();
     view.provider = source.provider().map(str::to_owned);
@@ -5240,7 +5261,10 @@ fn goal_notice(goal: Option<GoalInfo>) -> String {
 fn apply_model_changed(model: String, view: &mut ViewState) {
     if view.allow_custom_models && !view.models.contains(&model) {
         let inherited_efforts = view.model_efforts.values().next().cloned();
-        let configured = view.configured_models.min(view.models.len());
+        let configured = view
+            .configured_models
+            .min(nanus_link::MAX_OFFERED_MODELS.saturating_sub(1))
+            .min(view.models.len());
         while view.models.len() >= nanus_link::MAX_OFFERED_MODELS && configured < view.models.len()
         {
             let evicted = view.models.remove(configured);
@@ -6327,6 +6351,54 @@ mod tests {
         assert!(view.models.iter().any(|m| m == "dyn/model-69"));
         assert!(!view.models.iter().any(|m| m == "anthropic/claude-sonnet-4"));
         assert!(!view.model_efforts.contains_key("anthropic/claude-sonnet-4"));
+    }
+
+    #[test]
+    fn reconnecting_client_preserves_configured_models_boundary_and_stays_bounded() {
+        let mut models = vec![String::from("openai/gpt-4o"), String::from("qwen/qwen-2.5")];
+        for i in 0..(nanus_link::MAX_OFFERED_MODELS.saturating_sub(2)) {
+            models.push(format!("dyn/model-{i}"));
+        }
+        assert_eq!(models.len(), nanus_link::MAX_OFFERED_MODELS);
+
+        // Reconnecting client that learns configured_models == 2 stays bounded and evicts
+        // index 2 (oldest dynamic entry) rather than overflowing to 65.
+        let mut reconnected = ViewState::new();
+        reconnected.allow_custom_models = true;
+        reconnected.models = models.clone();
+        reconnected.configured_models = 2;
+        apply(
+            Frame::ModelChanged {
+                model: String::from("dyn/model-70"),
+            },
+            &mut reconnected,
+        );
+        assert_eq!(reconnected.models.len(), nanus_link::MAX_OFFERED_MODELS);
+        assert_eq!(reconnected.models[0], "openai/gpt-4o");
+        assert_eq!(reconnected.models[1], "qwen/qwen-2.5");
+        assert_eq!(reconnected.models[2], "dyn/model-1");
+        assert_eq!(
+            reconnected.models.last().map(String::as_str),
+            Some("dyn/model-70")
+        );
+
+        // Even if an older server omits configured_models and sends 64 models, clamping keeps
+        // view.models strictly within MAX_OFFERED_MODELS rather than growing to 65.
+        let mut legacy_peer = ViewState::new();
+        legacy_peer.allow_custom_models = true;
+        legacy_peer.models = models;
+        legacy_peer.configured_models = nanus_link::MAX_OFFERED_MODELS;
+        apply(
+            Frame::ModelChanged {
+                model: String::from("dyn/model-71"),
+            },
+            &mut legacy_peer,
+        );
+        assert_eq!(legacy_peer.models.len(), nanus_link::MAX_OFFERED_MODELS);
+        assert_eq!(
+            legacy_peer.models.last().map(String::as_str),
+            Some("dyn/model-71")
+        );
     }
 
     #[test]
@@ -9069,6 +9141,7 @@ mod tests {
                 plan: String::new(),
                 providers: Vec::new(),
                 allow_custom_models: false,
+                configured_models: None,
                 tools: 0,
                 version: nanus_link::protocol::PROTOCOL_VERSION,
             }),
@@ -11590,6 +11663,7 @@ mod tests {
             model: None,
             models: Vec::new(),
             allow_custom_models: false,
+            configured_models: None,
             model_efforts: Vec::new(),
             provider: None,
             plan: None,
