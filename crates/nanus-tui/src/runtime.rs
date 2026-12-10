@@ -2097,12 +2097,18 @@ fn flush_queue(source: &mut dyn SessionSource, view: &mut ViewState) {
 const MAX_MODEL_ID_BYTES: usize = 256;
 
 /// Returns `true` when `model` is a trimmed, non-empty model id within [`MAX_MODEL_ID_BYTES`]
-/// containing no ASCII control characters — matching the link server's validation.
+/// containing no control characters.
+///
+/// The agent's rule, restated because the interface does not link the composition that owns it.
+/// It has to be the *same* rule, not a looser one: the switch below is drawn before the agent
+/// answers, so an id this accepted and the agent refused would stay in the title bar as the
+/// model in force when it is not. `char::is_control` is what the agent asks, and it covers the
+/// C1 controls (`U+0080` to `U+009F`) that a test of the ASCII bytes alone lets through.
 fn valid_model_id(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= MAX_MODEL_ID_BYTES
         && model.trim() == model
-        && !model.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !model.chars().any(char::is_control)
 }
 
 /// Switches the model, or says why it could not.
@@ -6252,11 +6258,26 @@ mod tests {
 
         // Invalid free-form ids are refused locally without sending Request::SetModel.
         let oversized = "m".repeat(MAX_MODEL_ID_BYTES.saturating_add(1));
-        for bad in ["", "  ", " padded", "bad\nid", oversized.as_str()] {
+        // A C1 control is one the agent refuses too, so it is refused here rather than drawn as
+        // the model in force and then contradicted.
+        for bad in [
+            "",
+            "  ",
+            " padded",
+            "bad\nid",
+            "bad\u{85}id",
+            "bad\u{9b}id",
+            oversized.as_str(),
+        ] {
             switch_model(Some(bad.to_owned()), &mut source, &mut view);
             assert!(view.status.contains("invalid model id"), "{}", view.status);
+            assert_eq!(view.model.as_deref(), Some("openai/gpt-4o"), "{bad:?}");
         }
         assert!(source.requests.borrow().is_empty());
+        // The other direction: an id outside ASCII that holds no control character is one the
+        // agent accepts, so the stricter test must not refuse it.
+        assert!(valid_model_id("vendor/modèle-大"));
+        assert!(!valid_model_id("vendor/mod\u{85}le"));
 
         // Valid free-form id sends Request::SetModel and updates view.
         switch_model(

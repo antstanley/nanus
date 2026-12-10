@@ -70,6 +70,17 @@ fn test_config(workspace: &Path, home: &Path) -> NanusConfig {
     config
 }
 
+/// Removes the key this test files for `openrouter`, reporting whether one was there.
+///
+/// The home is a scratch directory, but the first store in the shipped chain is not: on macOS
+/// the agent files a key in the login keychain, which is the developer's own and outlives the
+/// test. The service name keeps it apart from a real `nanus` credential, and this takes it
+/// back out, so a run leaves nothing behind in a store it does not own.
+fn forget_stored_key(config: &NanusConfig) -> bool {
+    let secrets = nanus_bundle::compose::open_secrets(config).expect("the stores open");
+    nanus_kernel::runtime::block_on(secrets.clear("openrouter")).expect("the stores answer")
+}
+
 fn assert_catalogue(info: &nanus_link::AgentInfo) {
     assert!(!info.allow_custom_models, "built-in starts strict");
     let names: Vec<&str> = info.providers.iter().map(|p| p.name.as_str()).collect();
@@ -218,6 +229,8 @@ fn link_server_supports_custom_catalogue_keyless_switch_freeform_models_and_cred
     std::fs::create_dir_all(&home).expect("home");
 
     let config = test_config(&workspace, &home);
+    // What an interrupted run left in the platform store is not this run's starting state.
+    let _ = forget_stored_key(&config);
     let pending = nanus_kernel::runtime::block_on(compose(&config)).expect("compose");
     let harness = pending.start().expect("start");
     let agent = Rc::new(Agent::new(&harness, &workspace));
@@ -290,5 +303,9 @@ fn link_server_supports_custom_catalogue_keyless_switch_freeform_models_and_cred
     });
 
     harness.shutdown().expect("shutdown");
+    // The key the agent filed is taken back out of whichever store took it, and the second
+    // attempt finds nothing: the test leaves no credential behind it.
+    assert!(forget_stored_key(&config), "the filed key is removed");
+    assert!(!forget_stored_key(&config), "and nothing is left to remove");
     let _ = std::fs::remove_dir_all(&dir);
 }

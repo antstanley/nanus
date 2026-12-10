@@ -650,17 +650,58 @@ fn validate_custom_instance(
             "providers.{name}.context_budget: must be greater than zero"
         )));
     }
-    let header_pairs: Vec<(String, String)> = instance
-        .headers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    if let Err(error) = nanus_adapter_openai::validate_extra_headers(&header_pairs) {
-        return Err(BundleError::config(format!(
-            "providers.{name}.headers: {error}"
-        )));
-    }
+    validate_custom_headers(name, &instance.headers)?;
     Ok(())
+}
+
+/// Validates one instance's `headers`, naming the header a refusal is about and never its value.
+///
+/// The adapter's refusal says which rule was broken and deliberately carries no header. A reader
+/// with sixteen of them still has to be told which one, so the header is found here: the first
+/// that is refused on its own, and failing that the second spelling of a name that differs only
+/// in case. A refusal about the set as a whole — too many — has no header to name.
+fn validate_custom_headers(
+    name: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<(), BundleError> {
+    let pairs: Vec<(String, String)> = headers
+        .iter()
+        .map(|(header, value)| (header.clone(), value.clone()))
+        .collect();
+    let Err(error) = nanus_adapter_openai::validate_extra_headers(&pairs) else {
+        return Ok(());
+    };
+    let mut seen = BTreeSet::new();
+    let offending = pairs
+        .iter()
+        .find(|pair| {
+            nanus_adapter_openai::validate_extra_headers(core::slice::from_ref(*pair)).is_err()
+        })
+        .or_else(|| {
+            pairs
+                .iter()
+                .find(|(header, _)| !seen.insert(header.to_ascii_lowercase()))
+        })
+        .map(|(header, _)| header);
+    Err(BundleError::config(offending.map_or_else(
+        || format!("providers.{name}.headers: {error}"),
+        |header| format!("providers.{name}.headers: {header:?}: {error}"),
+    )))
+}
+
+/// A custom instance's static HTTP headers, whose `Debug` prints the names and never a value.
+///
+/// A [`Selection`] is a public type that derives `Debug`, and a header's value is the one part of
+/// it that a reader may have put something sensitive in despite being told not to. The
+/// configuration and the adapter already render names only; this keeps the selection between
+/// them from being the place a value reaches a log or a failed assertion.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct InstanceHeaders(BTreeMap<String, String>);
+
+impl core::fmt::Debug for InstanceHeaders {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.0.keys()).finish()
+    }
 }
 
 /// Builds the full selectable provider catalogue: built-ins first, then configured custom instances.
@@ -725,7 +766,7 @@ pub struct Selection {
     instance_context_budget: Option<u32>,
     instance_effort: Option<nanus_adapter_config::ReasoningEffort>,
     stream_usage: bool,
-    headers: BTreeMap<String, String>,
+    headers: InstanceHeaders,
 }
 
 impl Selection {
@@ -791,7 +832,7 @@ impl Selection {
             instance_context_budget: None,
             instance_effort: None,
             stream_usage: true,
-            headers: BTreeMap::new(),
+            headers: InstanceHeaders::default(),
         })
     }
 
@@ -842,7 +883,7 @@ impl Selection {
             instance_context_budget: instance.context_budget,
             instance_effort: instance.reasoning_effort,
             stream_usage: instance.stream_usage,
-            headers: instance.headers.clone(),
+            headers: InstanceHeaders(instance.headers.clone()),
         })
     }
 
@@ -885,7 +926,7 @@ impl Selection {
             instance_context_budget: None,
             instance_effort: None,
             stream_usage: true,
-            headers: BTreeMap::new(),
+            headers: InstanceHeaders::default(),
         }
     }
 
@@ -1063,7 +1104,7 @@ impl Selection {
     /// Returns the validated custom HTTP headers configured for this instance.
     #[must_use]
     pub const fn headers(&self) -> &BTreeMap<String, String> {
-        &self.headers
+        &self.headers.0
     }
 
     /// Returns the selected model's documented maximum output tokens, or `None` for custom
@@ -1617,5 +1658,102 @@ mod tests {
             .map(|(account, _)| *account)
             .collect();
         assert_eq!(openai, vec!["openai", "openai:subscription"]);
+    }
+    /// A configuration selecting a custom instance that carries `headers`.
+    fn with_headers(headers: &[(&str, &str)]) -> NanusConfig {
+        let mut config = NanusConfig {
+            provider: Some(String::from("gateway")),
+            ..config()
+        };
+        config.providers.insert(
+            String::from("gateway"),
+            CustomProviderConfig {
+                kind: nanus_adapter_config::CustomProviderKind::OpenAiChatCompletions,
+                base_url: String::from("https://gateway.example/v1"),
+                model: Some(String::from("some/model")),
+                models: Vec::new(),
+                max_tokens: None,
+                context_budget: None,
+                reasoning_effort: None,
+                stream_usage: true,
+                headers: headers
+                    .iter()
+                    .map(|(header, value)| ((*header).to_owned(), (*value).to_owned()))
+                    .collect(),
+            },
+        );
+        config
+    }
+
+    /// A selection is a public type that derives `Debug`, so its rendering is held to the rule
+    /// the configuration and the adapter follow: a header is named and its value is not shown.
+    #[test]
+    fn a_selections_debug_names_custom_headers_and_never_their_values() {
+        let config = with_headers(&[("X-Title", "value-that-must-stay-out"), ("X-Route", "eu")]);
+        let selection = Selection::resolve(&config).expect("the instance resolves");
+        let rendered = format!("{selection:?}");
+        assert!(rendered.contains("X-Title"), "{rendered}");
+        assert!(rendered.contains("X-Route"), "{rendered}");
+        assert!(!rendered.contains("value-that-must-stay-out"), "{rendered}");
+        // The other direction: the request still carries the value the rendering leaves out.
+        assert_eq!(
+            selection.headers().get("X-Title").map(String::as_str),
+            Some("value-that-must-stay-out")
+        );
+        // And a built-in selection has none to show.
+        let builtin = format!("{:?}", Selection::default_for(Provider::DeepSeek));
+        assert!(builtin.contains("headers: []"), "{builtin}");
+    }
+
+    /// A refused header is named, so a reader with several knows which to fix, and its value is
+    /// never part of the sentence.
+    #[test]
+    fn a_refused_header_is_named_and_its_value_is_never_shown() {
+        // Each case is the headers configured and the name the refusal has to carry.
+        type Headers = &'static [(&'static str, &'static str)];
+        let cases: [(Headers, &str); 3] = [
+            // An authentication header among acceptable ones.
+            (
+                &[("Authorization", "Bearer hidden-value"), ("X-Title", "ok")],
+                "\"Authorization\"",
+            ),
+            // A value that is not HTTP header syntax.
+            (
+                &[("X-Title", "ok"), ("X-Trace", "hidden-value\nInjected: 1")],
+                "\"X-Trace\"",
+            ),
+            // Two spellings of one name: the second is the one reported.
+            (
+                &[("X-Title", "hidden-value"), ("x-title", "hidden-value")],
+                "\"x-title\"",
+            ),
+        ];
+        for (headers, named) in cases {
+            let error = Selection::resolve(&with_headers(headers))
+                .expect_err("the header is refused")
+                .to_string();
+            assert!(error.contains("providers.gateway.headers"), "{error}");
+            assert!(error.contains(named), "{error}");
+            assert!(!error.contains("hidden-value"), "{error}");
+        }
+
+        // Too many is a refusal about the set, which has no one header to name.
+        let many: Vec<(String, String)> = (0..=nanus_adapter_openai::MAX_EXTRA_HEADERS)
+            .map(|index| (format!("X-Header-{index}"), String::from("hidden-value")))
+            .collect();
+        let many: Vec<(&str, &str)> = many
+            .iter()
+            .map(|(header, value)| (header.as_str(), value.as_str()))
+            .collect();
+        let error = Selection::resolve(&with_headers(&many))
+            .expect_err("too many headers are refused")
+            .to_string();
+        assert!(error.contains("providers.gateway.headers"), "{error}");
+        assert!(!error.contains("X-Header-0"), "{error}");
+        assert!(!error.contains("hidden-value"), "{error}");
+
+        // And headers that break no rule resolve.
+        let accepted = with_headers(&[("HTTP-Referer", "https://example.com"), ("X-Title", "n")]);
+        assert!(Selection::resolve(&accepted).is_ok());
     }
 }
