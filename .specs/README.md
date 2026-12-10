@@ -1,10 +1,12 @@
 # Nanus change specifications
 
-**Status:** Draft · **Date:** 2026-10-05 · **Owner:** Ant Stanley · **Scope:** Repo-wide proposals
+**Status:** Draft · **Date:** 2026-12-10 · **Owner:** Ant Stanley · **Scope:** Repo-wide proposals
 
 Current behavior and architecture remain documented in [the documentation index](../docs/README.md). This directory holds requested change proposals, not a second canonical description of the implemented code.
 
 ## Change specs
+
+- [Generic OpenAI-compatible provider (`openai-chat-completions`)](changes/2026-12-10-generic_openai_chat_completions_provider.md) — Accepted: add a generic `openai-chat-completions` provider type (`Vendor::Compatible`) instantiable under multiple named `[providers.<name>]` entries in `config.toml`, with Chat Completions only, optional `max_tokens` and `reasoning_effort` (omitted when unset), per-instance `stream_usage` opt-out, bounded non-secret custom HTTP headers (`[providers.<name>.headers]`), free-form `/model <id>` switching (via defaulted `allow_custom_models`, no protocol version bump), optional Bearer authentication (header omitted when no credential is stored), per-instance `context_budget`, and strict capability boundaries (legacy mode everywhere; managed context and images stay unsupported without exact evidence). Nothing is implemented.
 
 - [Host tools — a supported registration hook and declared destructiveness](changes/2026-10-29-host_tools.md) — Implemented locally 2026-10-29, unpublished: `Pending::with_tools` and `host_tools::register` give an embedding host a checked way to add its own tools, run inside `start` so the count and first request agree; tools declare `Destructive::{Never, ByCommand, Always}` and an undeclared one is asked about under `permitted` (owner decision: fail closed). Stock tools are declared so their behaviour is unchanged. Guide in [`docs/host-tools.md`](../docs/host-tools.md); worked example in `examples/embedded/tests/host_tool.rs`. Native Windows not run.
 
