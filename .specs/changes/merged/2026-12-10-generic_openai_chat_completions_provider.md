@@ -1,6 +1,6 @@
 # Change: Generic OpenAI-compatible provider (`openai-chat-completions`)
 
-**Status:** Accepted · **Date:** 2026-12-10 · **Owner:** Ant Stanley · **Target:** `nanus-adapter-config`, `nanus-adapter-openai`, `nanus-bundle`, `nanus-link`, `nanus-tui`, `nanus-cli`
+**Status:** Merged · **Date:** 2026-12-10 · **Merged:** 2026-12-10 · **Owner:** Ant Stanley · **Target:** `nanus-adapter-config`, `nanus-adapter-openai`, `nanus-bundle`, `nanus-link`, `nanus-tui`, `nanus-cli`
 
 Add a single generic provider type, `openai-chat-completions`, that users instantiate under one or more custom names in `config.toml` (`[providers.<name>]`). Each named instance speaks OpenAI Chat Completions (`/chat/completions`), defaults to `max_tokens` (omitted when unset), omits `reasoning_effort` unless explicitly configured, allows opting out of `stream_options` (`stream_usage = false`), accepts bounded non-secret custom HTTP headers (`[providers.<name>.headers]`), allows free-form `/model <any-id>` switching, treats credentials as optional (sending `Authorization: Bearer` when present and omitting the header when absent), and follows nanus's existing strict capability policy (legacy context everywhere; managed context and image input stay unsupported without exact evidence). Nothing in `nanus-domain`, `nanus-ports`, `nanus-kernel`, or `nanus-adapter-secret` changes, and neither `CONFIG_VERSION`, `SESSION_FORMAT_VERSION`, nor `PROTOCOL_VERSION` moves.
 
@@ -22,17 +22,17 @@ Today `nanus` supports five compiled-in providers (`deepseek`, `zai`, `anthropic
 
 | Canonical page | Nature of change |
 |---|---|
-| [`docs/features.md`](../../docs/features.md#model-providers) | Update five-provider and missing-credential statements; add named `[providers.<name>]` instances of type `openai-chat-completions`, wire defaults, `stream_usage`, custom headers, free-form `/model`, and strict capability boundaries. |
-| [`docs/features.md`](../../docs/features.md#credentials) | Update env-var list and account rules for optional custom-instance credentials (`<name>` / `<NAME>_API_KEY`). |
-| [`docs/features.md`](../../docs/features.md#configuration) | Update "flat TOML" phrasing, `provider` values, `max_tokens`/`reasoning_effort` defaults, and env-var table; add `[providers.<name>]` fields (including `stream_usage` and `headers`). |
-| [`docs/features.md`](../../docs/features.md#the-interface) | Update `/provider` summary to narrow the missing-credential key prompt to built-in providers (custom instances switch directly). |
-| [`docs/tui.md`](../../docs/tui.md#switching-models) | Update `/model <id>` refusal rule to allow free-form ids on providers with `allow_custom_models`. |
-| [`docs/tui.md`](../../docs/tui.md#switching-providers) | Update missing-credential rule so optional-credential custom instances switch directly without prompting for a key. |
-| [`docs/status.md`](../../docs/status.md#known-limits) | Update the providers bullet to record custom `openai-chat-completions` instances and their Chat-only, legacy-context-only limits. |
-| [`SAFETY.md`](../../SAFETY.md#secrets) | Update env-var bullet; add custom-instance credential isolation, omitted `Authorization` when unauthenticated, forbidden auth/transport headers, and redacted custom header values in diagnostics. |
-| [`AGENTS.md`](../../AGENTS.md#configuration-and-environment) | Update config-file phrasing from "flat TOML" to note nested `[providers.<name>]` tables, and add `<NAME>_API_KEY` to `<PROVIDER>_API_KEY`. |
-| [`AGENTS.md`](../../AGENTS.md#invariants-that-are-enforced-by-tests) | Add custom-provider invariants (optional credentials, Chat-only wire, strict capability refusal, header-value redaction). |
-| [`AGENTS.md`](../../AGENTS.md#how-to-make-common-changes) | Update "Add a model provider" to note `Vendor::Compatible`, `ProviderId`, and `[providers.<name>]`. |
+| [`docs/features.md`](../../../docs/features.md#model-providers) | Update five-provider and missing-credential statements; add named `[providers.<name>]` instances of type `openai-chat-completions`, wire defaults, `stream_usage`, custom headers, free-form `/model`, and strict capability boundaries. |
+| [`docs/features.md`](../../../docs/features.md#credentials) | Update env-var list and account rules for optional custom-instance credentials (`<name>` / `<NAME>_API_KEY`). |
+| [`docs/features.md`](../../../docs/features.md#configuration) | Update "flat TOML" phrasing, `provider` values, `max_tokens`/`reasoning_effort` defaults, and env-var table; add `[providers.<name>]` fields (including `stream_usage` and `headers`). |
+| [`docs/features.md`](../../../docs/features.md#the-interface) | Update `/provider` summary to narrow the missing-credential key prompt to built-in providers (custom instances switch directly). |
+| [`docs/tui.md`](../../../docs/tui.md#switching-models) | Update `/model <id>` refusal rule to allow free-form ids on providers with `allow_custom_models`. |
+| [`docs/tui.md`](../../../docs/tui.md#switching-providers) | Update missing-credential rule so optional-credential custom instances switch directly without prompting for a key. |
+| [`docs/status.md`](../../../docs/status.md#known-limits) | Update the providers bullet to record custom `openai-chat-completions` instances and their Chat-only, legacy-context-only limits. |
+| [`SAFETY.md`](../../../SAFETY.md#secrets) | Update env-var bullet; add custom-instance credential isolation, omitted `Authorization` when unauthenticated, forbidden auth/transport headers, and redacted custom header values in diagnostics. |
+| [`AGENTS.md`](../../../AGENTS.md#configuration-and-environment) | Update config-file phrasing from "flat TOML" to note nested `[providers.<name>]` tables, and add `<NAME>_API_KEY` to `<PROVIDER>_API_KEY`. |
+| [`AGENTS.md`](../../../AGENTS.md#invariants-that-are-enforced-by-tests) | Add custom-provider invariants (optional credentials, Chat-only wire, strict capability refusal, header-value redaction). |
+| [`AGENTS.md`](../../../AGENTS.md#how-to-make-common-changes) | Update "Add a model provider" to note `Vendor::Compatible`, `ProviderId`, and `[providers.<name>]`. |
 
 ---
 

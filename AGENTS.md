@@ -209,8 +209,7 @@ Contract to preserve:
 
 ## Configuration and environment
 
-- Config file: `<platform config dir>/nanus/config.toml` (flat TOML, every field
-  defaulted, `config_version` for migrations).
+- Config file: `<platform config dir>/nanus/config.toml` (flat top-level TOML keys plus optional `[providers.<name>]` tables for named `openai-chat-completions` instances, every field defaulted, `config_version` for migrations).
 - `NANUS_CONFIG` — override the config file path.
 - `tui_detail` — how much of a tool call and a thinking segment the interface draws:
   `compact` (the default) is one line each, `full` is the whole argument block and the whole
@@ -232,12 +231,7 @@ Contract to preserve:
   *answer* is ever parsed: reasoning and tool output are drawn verbatim, so a diff cannot
   become a bulleted list. The renderer does no I/O — an image is a placeholder and a URL is
   never fetched — and `docs/tui.md` is the whole of it.
-- `<PROVIDER>_API_KEY` (`DEEPSEEK_API_KEY`, `ZAI_API_KEY`, `ANTHROPIC_API_KEY`,
-  `OPENAI_API_KEY`, `INCEPTION_API_KEY`) — provider credentials, and the *last* store in
-  the chain. A key
-  is normally stored with `nanus auth set <provider>` (the macOS keychain, then a
-  `0600` file under `<nanus home>/secrets/`). It is **never** stored in
-  `NanusConfig`, serialised, or rendered by `Debug`.
+- `<PROVIDER>_API_KEY` (`DEEPSEEK_API_KEY`, `ZAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `INCEPTION_API_KEY`, or `<NAME>_API_KEY` for a configured `[providers.<name>]` instance) — provider credentials, and the *last* store in the chain (optional for `openai-chat-completions` custom instances). A key is normally stored with `nanus auth set <provider>` (the macOS keychain, then a `0600` file under `<nanus home>/secrets/`). It is **never** stored in `NanusConfig`, serialised, or rendered by `Debug`.
 - `NANUS_HOME` — override the session-store home. Sessions live under
   `$NANUS_HOME/sessions/` (default: the platform config dir).
 - `home` / `credential_service` — the configuration's own nanus home and keychain service name,
@@ -559,6 +553,7 @@ design docs too.
   gap rather than a plausible value. `SESSION_FORMAT_VERSION` guards how the *body*
   is read, so adding a header field does not move it — moving it would make every
   existing transcript unreadable, and the log is the only copy there is.
+- **Custom `openai-chat-completions` instances are Chat-only, optional-auth, and carry no fabricated capability evidence.** `[providers.<name>]` instances run through `Vendor::Compatible`: `base_url` is required and absolute, `Protocol::Responses` is refused, `max_tokens` and `reasoning_effort` are omitted on the wire unless configured, `stream_options` is omitted when `stream_usage = false`, absent credentials omit the `Authorization` header (while store read errors are surfaced), custom header names cannot include auth/transport headers and header values are never rendered by `Debug` or `nanus config`, and `ModelCapabilities::default()` / `ManagedSupport::Unsupported` hold unconditionally.
 
 ## How to make common changes
 
@@ -579,15 +574,7 @@ tool lives in the host's own crate, depends on `nanus-domain` (and `nanus-bundle
 `examples/embedded/tests/host_tool.rs` the worked example. A change to *how* a host tool is
 registered or gated is a change here, and it should keep that example passing.
 
-**Add a model provider.** Implement `nanus_ports::LlmPort` in a new adapter crate. If
-the provider speaks OpenAI's chat-completions shape, add a `Vendor` entry to
-`nanus-adapter-openai` and an exact-evidence module beside `zai.rs` instead of a crate of
-its own. Either way, add a row to the table in `nanus-bundle/src/provider.rs` (name,
-credential variable, plans, models, output ceiling, whether the effort knob reaches it),
-and add the arm that builds it in `compose::build_llm`. The configuration schema does not
-change: `provider`, `plan`, `base_url`, and `model` are already optional strings, and
-`Selection` is what resolves them. Nothing under `nanus-domain` or the tools should
-change — if it does, the seam is being crossed.
+**Add a model provider.** Implement `nanus_ports::LlmPort` in a new adapter crate. If the provider speaks OpenAI's chat-completions shape, add a `Vendor` entry to `nanus-adapter-openai` and an exact-evidence module beside `zai.rs` instead of a crate of its own (user-configured generic endpoints already use `Vendor::Compatible` via `[providers.<name>]` without code changes). For a compiled-in provider, add a row to `Provider` in `nanus-bundle/src/provider.rs` (name, credential variable, plans, models, output ceiling, whether the effort knob reaches it), and add the arm that builds it in `compose::build_llm`. Nothing under `nanus-domain` or the tools should change — if it does, the seam is being crossed.
 
 **Add a secret store.** Implement `nanus_adapter_secret::SecretBackend` and put it in
 the chain `Secrets::new` builds. Nothing above it changes: the port, the

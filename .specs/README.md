@@ -6,8 +6,6 @@ Current behavior and architecture remain documented in [the documentation index]
 
 ## Change specs
 
-- [Generic OpenAI-compatible provider (`openai-chat-completions`)](changes/2026-12-10-generic_openai_chat_completions_provider.md) — Accepted: add a generic `openai-chat-completions` provider type (`Vendor::Compatible`) instantiable under multiple named `[providers.<name>]` entries in `config.toml`, with Chat Completions only, optional `max_tokens` and `reasoning_effort` (omitted when unset), per-instance `stream_usage` opt-out, bounded non-secret custom HTTP headers (`[providers.<name>.headers]`), free-form `/model <id>` switching (via defaulted `allow_custom_models`, no protocol version bump), optional Bearer authentication (header omitted when no credential is stored), per-instance `context_budget`, and strict capability boundaries (legacy mode everywhere; managed context and images stay unsupported without exact evidence). Nothing is implemented.
-
 - [Host tools — a supported registration hook and declared destructiveness](changes/2026-10-29-host_tools.md) — Implemented locally 2026-10-29, unpublished: `Pending::with_tools` and `host_tools::register` give an embedding host a checked way to add its own tools, run inside `start` so the count and first request agree; tools declare `Destructive::{Never, ByCommand, Always}` and an undeclared one is asked about under `permitted` (owner decision: fail closed). Stock tools are declared so their behaviour is unchanged. Guide in [`docs/host-tools.md`](../docs/host-tools.md); worked example in `examples/embedded/tests/host_tool.rs`. Native Windows not run.
 
 - [Bounded, recoverable context management](changes/2026-10-05-context_management.md) — Implemented locally, unpublished: opt-in managed context with fragment selection, context tools, checkpoints, recall, shell archives and retiring deletion; deterministic acceptance on macOS; live provider acceptance and the held-out evaluation (T34) not run. Contract in [`docs/context-management.md`](../docs/context-management.md).
@@ -34,6 +32,10 @@ Current behavior and architecture remain documented in [the documentation index]
 - [Library embedding, argument-aware policy and multimodal tool results](changes/2026-09-30-library_embedding_and_multimodal_results.md) — Proposed; supports an embedding host without Claude plugin support.
 
 - [read_video design review and verification](changes/2026-10-01-read_video_extension.review.md) — Independent semi-formal findings, fixes and successful recheck; records schema checks and repository gate results.
+
+## Merged change specs
+
+- [Generic OpenAI-compatible provider (`openai-chat-completions`)](changes/merged/2026-12-10-generic_openai_chat_completions_provider.md) — Merged 2026-12-10: implemented named `[providers.<name>]` instances (`type = "openai-chat-completions"`, `Vendor::Compatible`) across config, adapter, bundle, link, TUI, and CLI, applied canonical doc updates to `docs/features.md`, `docs/tui.md`, `docs/status.md`, `SAFETY.md`, and `AGENTS.md`, and verified all workspace quality gates.
 
 ## Research
 

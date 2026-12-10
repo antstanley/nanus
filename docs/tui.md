@@ -763,11 +763,7 @@ lie. `PermissionPreset` and its three names are in
 A model is chosen by configuration and can be changed without restarting: `Alt+P` moves to the
 next one the agent offers, `/model` opens a selector listing every id the agent offers, and
 `/model <id>` names one directly. The title bar says which model is answering. The list comes
-from the agent's handshake rather than from the interface, because which models exist is a
-decision of the composition — an interface that cycled a list of its own would offer models the
-agent refuses — and the agent refuses an id it does not offer with a sentence naming the ones it
-does. A session that offers nothing to switch to, which is every recording, says so rather than
-drawing a list nobody would honour.
+from the agent's handshake rather than from the interface, because which models exist is a decision of the composition — an interface that cycled a list of its own would offer models the agent refuses. For built-in providers the agent refuses an id it does not offer with a sentence naming the ones it does; for custom `openai-chat-completions` instances (`allow_custom_models = true`), `/model <id>` accepts any valid model id directly while `Alt+P` and `/model` cycle the offered list. A session that offers nothing to switch to, which is every recording, says so rather than drawing a list nobody would honour.
 
 **The selector is where the ids are read.** `Alt+P` cycles blind — a reader presses it until the
 title bar happens to name what they wanted — so `/model` opens a dialog instead: one row per
@@ -807,12 +803,7 @@ chooses both, which matters because a plan is what a request actually goes to: z
 credential of its own. A plan this build cannot honour would be a row that says why rather than a
 row that is missing.
 
-**A provider with no credential asks before it refuses.** Choosing one whose key is not configured
-answers with a question rather than an error: store a key now? `y` or `Enter` opens a masked field,
-the key is typed and `Enter` stores it, and the switch is retried. The key travels the local socket
-to the agent, which owns the credential store, and is written there — it is never echoed back, never
-drawn, and never kept in the interface once it has been sent. `n` or `Esc` cancels, and the provider
-stays what it was.
+**A built-in provider with no credential asks before it refuses.** Choosing a built-in provider whose key is not configured answers with a question rather than an error: store a key now? `y` or `Enter` opens a masked field, the key is typed and `Enter` stores it, and the switch is retried. The key travels the local socket to the agent, which owns the credential store, and is written there — it is never echoed back, never drawn, and never kept in the interface once it has been sent. `n` or `Esc` cancels, and the provider stays what it was. Custom `openai-chat-completions` instances treat credentials as optional and switch directly without prompting; when an endpoint requires a key, store it with `nanus auth set <name>` or `<NAME>_API_KEY`.
 
 **A plan may take a key of its own, and the question names it.** z.ai's coding subscription is a
 coding-plan key on a different host, not something a pay-as-you-go API key can replace, so its
