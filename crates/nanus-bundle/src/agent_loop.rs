@@ -375,6 +375,9 @@ pub struct AgentRunner {
     /// host gets. `true` is a configuration that named no budget: the model's documented window
     /// is the budget, and a model with none keeps the configured value as its fallback.
     model_context: bool,
+    /// Per-instance prompt budget override (for example `[providers.<name>].context_budget`),
+    /// queued behind step holds alongside adapter/model/effort changes.
+    context_budget_override: core::cell::Cell<Option<u32>>,
     /// The working target a host named for managed requests, or `None` for the default.
     ///
     /// Read through [`working_target`](nanus_domain::context::managed::working_target) with the
@@ -458,6 +461,7 @@ impl AgentRunner {
             selection: selection::Selection::default(),
             capture: None,
             model_context: false,
+            context_budget_override: core::cell::Cell::new(None),
             working_target: None,
             cold_fit: true,
             hide_break_even: true,
@@ -622,9 +626,19 @@ impl AgentRunner {
     /// the window of the model in force when its adapter documents one.
     #[must_use]
     pub fn context_budget(&self) -> u32 {
+        if let Some(budget) = self.context_budget_override.get() {
+            return budget;
+        }
         self.model_limits()
             .and_then(|caps| caps.context_window_tokens)
             .unwrap_or(self.config.context_budget)
+    }
+
+    /// Replaces the per-provider prompt budget override; queued across held steps.
+    pub fn set_context_budget(&self, budget: Option<u32>) {
+        if !self.selection.context_budget(budget) {
+            self.context_budget_override.set(budget);
+        }
     }
 
     /// Returns the budget the ordinary text path fits a conversation's messages into.
@@ -640,6 +654,9 @@ impl AgentRunner {
     /// input limit), and a quarter of it is left unspent for code and JSON, which tokenize closer
     /// to three characters a token than four, and for the tool schemas sent outside the count.
     pub fn prompt_budget(&self) -> u32 {
+        if let Some(budget) = self.context_budget_override.get() {
+            return budget;
+        }
         let Some(caps) = self.model_limits() else {
             return self.config.context_budget;
         };

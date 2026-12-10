@@ -20,7 +20,7 @@ use nanus_tool_video::{
 
 use crate::compose::ProviderSwitch;
 use crate::error::BundleError;
-use crate::provider::Provider;
+use crate::provider::{Provider, ProviderId};
 
 /// The plan whose endpoint takes no output ceiling on the wire.
 const SUBSCRIPTION: &str = "subscription";
@@ -35,12 +35,12 @@ const ORIGIN_UNKNOWN: &str = "unknown";
 /// A model qualifies by having an exact image profile with live evidence in
 /// `docs/vision-evidence.md`; nothing here infers support from a name. Both are the smaller
 /// of the provider's verified models, because describing four stills does not need the largest.
-const fn analysis_model(provider: Provider) -> Option<&'static str> {
+const fn analysis_model(provider: &ProviderId) -> Option<&'static str> {
     match provider {
-        Provider::Anthropic => Some("claude-sonnet-5-5"),
-        Provider::OpenAi => Some("gpt-6-luna"),
-        Provider::DeepSeek => Some("deepseek-flash"),
-        Provider::Zai | Provider::Inception => None,
+        ProviderId::Builtin(Provider::Anthropic) => Some("claude-sonnet-5-5"),
+        ProviderId::Builtin(Provider::OpenAi) => Some("gpt-6-luna"),
+        ProviderId::Builtin(Provider::DeepSeek) => Some("deepseek-flash"),
+        ProviderId::Builtin(Provider::Zai | Provider::Inception) | ProviderId::Custom(_) => None,
     }
 }
 
@@ -85,7 +85,7 @@ impl VideoRouting for StockRouting {
                 .map_err(|error| VideoError::Unavailable(format!("read_video: {error}")))?;
             let provenance = Provenance {
                 provider: provider.name().to_owned(),
-                plan: selection.plan().name.to_owned(),
+                plan: selection.plan_name().to_owned(),
                 model: model.to_owned(),
                 endpoint_origin: origin_of(selection.endpoint()),
                 protocol: protocol_of(provider, selection.protocol(), model).to_owned(),
@@ -95,10 +95,12 @@ impl VideoRouting for StockRouting {
                     .to_owned(),
             };
             let mut analyzer = LlmAnalyzer::new(llm, model, provenance)?;
-            if selection.plan().name == SUBSCRIPTION {
+            if selection.plan_name() == SUBSCRIPTION
+                && let Some(ceiling) = selection.max_output_tokens()
+            {
                 // This endpoint takes no output ceiling, so the request's ceiling only sizes
                 // the local reservation. Reserve the provider's whole documented ceiling.
-                analyzer = analyzer.with_request_tokens(selection.max_output_tokens());
+                analyzer = analyzer.with_request_tokens(ceiling);
             }
             let analyzer = analyzer.with_budget(Rc::clone(&self.budget))?;
             let analyzer: Rc<dyn VideoAnalyzer> = Rc::new(analyzer);
@@ -145,15 +147,18 @@ fn origin_of(endpoint: &str) -> String {
 /// composition leaves the adapter on automatic routing, under which the plan's wire is used
 /// except that `OpenAI`'s own models from the `gpt-5.6` generation on go to Responses. This is
 /// `OpenAiConfig::protocol_for` under that policy, and a test holds the two together.
-fn protocol_of(provider: Provider, plan: Protocol, model: &str) -> &'static str {
+fn protocol_of(provider: &ProviderId, plan: Protocol, model: &str) -> &'static str {
     match provider {
-        Provider::Anthropic => "messages",
-        Provider::OpenAi if plan == Protocol::Responses || Protocol::responses_first(model) => {
+        ProviderId::Builtin(Provider::Anthropic) => "messages",
+        ProviderId::Builtin(Provider::OpenAi)
+            if plan == Protocol::Responses || Protocol::responses_first(model) =>
+        {
             "responses"
         }
-        Provider::OpenAi | Provider::DeepSeek | Provider::Zai | Provider::Inception => {
-            "chat-completions"
-        }
+        ProviderId::Builtin(
+            Provider::OpenAi | Provider::DeepSeek | Provider::Zai | Provider::Inception,
+        )
+        | ProviderId::Custom(_) => "chat-completions",
     }
 }
 
@@ -195,15 +200,28 @@ mod tests {
 
     #[test]
     fn only_providers_with_verified_image_models_have_a_route() {
-        // z.ai and Inception are the stock providers with nothing to route to.
+        // z.ai, Inception, and custom providers have no verified image route.
         assert_eq!(
-            analysis_model(Provider::Anthropic),
+            analysis_model(&ProviderId::Builtin(Provider::Anthropic)),
             Some("claude-sonnet-5-5")
         );
-        assert_eq!(analysis_model(Provider::OpenAi), Some("gpt-6-luna"));
-        assert_eq!(analysis_model(Provider::DeepSeek), Some("deepseek-flash"));
-        assert_eq!(analysis_model(Provider::Zai), None);
-        assert_eq!(analysis_model(Provider::Inception), None);
+        assert_eq!(
+            analysis_model(&ProviderId::Builtin(Provider::OpenAi)),
+            Some("gpt-6-luna")
+        );
+        assert_eq!(
+            analysis_model(&ProviderId::Builtin(Provider::DeepSeek)),
+            Some("deepseek-flash")
+        );
+        assert_eq!(analysis_model(&ProviderId::Builtin(Provider::Zai)), None);
+        assert_eq!(
+            analysis_model(&ProviderId::Builtin(Provider::Inception)),
+            None
+        );
+        assert_eq!(
+            analysis_model(&ProviderId::Custom("ollama".to_owned())),
+            None
+        );
     }
 
     #[test]
@@ -247,7 +265,7 @@ mod tests {
                     Protocol::ChatCompletions => "chat-completions",
                 };
                 assert_eq!(
-                    protocol_of(Provider::OpenAi, plan, model),
+                    protocol_of(&ProviderId::Builtin(Provider::OpenAi), plan, model),
                     routed,
                     "{model} on {plan:?}"
                 );
@@ -256,19 +274,27 @@ mod tests {
         // The stock analysis model is on Responses on either plan, and an older one is not.
         let api = Protocol::ChatCompletions;
         assert_eq!(
-            protocol_of(Provider::OpenAi, api, "gpt-6-luna"),
+            protocol_of(&ProviderId::Builtin(Provider::OpenAi), api, "gpt-6-luna"),
             "responses"
         );
         assert_eq!(
-            protocol_of(Provider::OpenAi, api, "gpt-4.1"),
+            protocol_of(&ProviderId::Builtin(Provider::OpenAi), api, "gpt-4.1"),
             "chat-completions"
         );
         assert_eq!(
-            protocol_of(Provider::Anthropic, api, "claude-sonnet-5-5"),
+            protocol_of(
+                &ProviderId::Builtin(Provider::Anthropic),
+                api,
+                "claude-sonnet-5-5"
+            ),
             "messages"
         );
         assert_eq!(
-            protocol_of(Provider::Inception, api, "mercury-3"),
+            protocol_of(&ProviderId::Builtin(Provider::Inception), api, "mercury-3"),
+            "chat-completions"
+        );
+        assert_eq!(
+            protocol_of(&ProviderId::Custom("ollama".to_owned()), api, "gpt-6-luna"),
             "chat-completions"
         );
     }

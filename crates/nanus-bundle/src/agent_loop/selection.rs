@@ -18,6 +18,7 @@ struct Pending {
     model: Option<String>,
     effort: PendingEffort,
     llm: Option<LlmHandle>,
+    context_budget: PendingContextBudget,
 }
 
 #[derive(Default)]
@@ -25,6 +26,13 @@ enum PendingEffort {
     #[default]
     Unchanged,
     Set(Option<ReasoningEffort>),
+}
+
+#[derive(Default)]
+enum PendingContextBudget {
+    #[default]
+    Unchanged,
+    Set(Option<u32>),
 }
 
 /// A step's hold on the selection; setters queue until the last one is dropped.
@@ -72,6 +80,15 @@ impl Selection {
         true
     }
 
+    pub(super) fn context_budget(&self, budget: Option<u32>) -> bool {
+        if self.holds.get() == 0 {
+            self.changed();
+            return false;
+        }
+        self.pending.borrow_mut().context_budget = PendingContextBudget::Set(budget);
+        true
+    }
+
     /// The adapter a held step has queued, which the next request will be sent through.
     pub(super) fn pending_llm(&self) -> Option<LlmHandle> {
         self.pending.borrow().llm.clone()
@@ -113,7 +130,8 @@ impl Drop for Hold<'_> {
         let pending = core::mem::take(&mut *selection.pending.borrow_mut());
         let changed = pending.model.is_some()
             || !matches!(pending.effort, PendingEffort::Unchanged)
-            || pending.llm.is_some();
+            || pending.llm.is_some()
+            || !matches!(pending.context_budget, PendingContextBudget::Unchanged);
         if let Some(model) = pending.model {
             *self.runner.model.borrow_mut() = model;
         }
@@ -122,6 +140,9 @@ impl Drop for Hold<'_> {
         }
         if let Some(llm) = pending.llm {
             *self.runner.llm.borrow_mut() = llm;
+        }
+        if let PendingContextBudget::Set(budget) = pending.context_budget {
+            self.runner.context_budget_override.set(budget);
         }
         if changed {
             selection.changed();

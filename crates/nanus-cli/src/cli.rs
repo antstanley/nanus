@@ -42,7 +42,10 @@ use clap::{CommandFactory, Parser, Subcommand};
 use nanus_adapter_config::NanusConfig;
 use nanus_bundle::authorize::{AUTHORIZATION_TIMEOUT, POLL_MARGIN};
 use nanus_bundle::compose::open_store;
-use nanus_bundle::{Harness, LastSelection, Provider, Selection, authorize, compose};
+use nanus_bundle::{
+    DEFAULT_PLAN, Harness, LastSelection, Provider, ProviderId, Selection, authorize, compose,
+    custom_credential_env, validate_custom_providers,
+};
 use nanus_domain::ApprovalPolicy;
 use nanus_kernel::runtime::block_on as kernel_block_on;
 use std::ffi::OsString;
@@ -1710,13 +1713,14 @@ fn finish_harness(harness: &Harness) -> Result<(), String> {
 /// platform store's service name — and a key filed anywhere else would not be found by a run.
 async fn prepare_auth(args: &Options, action: AuthAction) -> Result<Ready, String> {
     let config = load(args)?;
+    validate_custom_providers(&config.providers).map_err(|error| error.to_string())?;
     let secrets = compose::open_secrets(&config).map_err(|error| error.to_string())?;
     match action {
         AuthAction::Set { provider } => {
-            let account = key_account(&provider)?;
+            let account = key_account(&provider, &config)?;
             let credential = read_credential().await?;
             secrets
-                .set(account, &credential)
+                .set(&account, &credential)
                 .await
                 .map_err(|error| error.to_string())?;
             // Which store answered is reported, because a fallback that is in use is
@@ -1728,7 +1732,7 @@ async fn prepare_auth(args: &Options, action: AuthAction) -> Result<Ready, Strin
             Ok(Ready::Done)
         }
         AuthAction::Login { provider } => {
-            let (provider, plan) = authorization_target(&provider)?;
+            let (provider, plan) = authorization_target(&provider, &config)?;
             let pending = authorize::begin_for(provider, Some(plan))
                 .await
                 .map_err(|error| error.to_string())?;
@@ -1767,9 +1771,9 @@ async fn prepare_auth(args: &Options, action: AuthAction) -> Result<Ready, Strin
             }
         }
         AuthAction::Clear { provider } => {
-            let account = provider_account(&provider)?;
+            let account = provider_account(&provider, &config)?;
             let removed = secrets
-                .clear(account)
+                .clear(&account)
                 .await
                 .map_err(|error| error.to_string())?;
             if removed {
@@ -1779,12 +1783,7 @@ async fn prepare_auth(args: &Options, action: AuthAction) -> Result<Ready, Strin
                 // comes from a variable is told where to remove it rather than being
                 // left with a credential this command cannot see. The variable is the
                 // one the account falls back to, which a plan's own account names.
-                let fallback = Provider::ALL
-                    .iter()
-                    .flat_map(|provider| provider.accounts())
-                    .find(|(name, _)| *name == account)
-                    .and_then(|(_, env)| env)
-                    .unwrap_or("");
+                let fallback = fallback_env_for_account(&account, &config);
                 println!(
                     "nanus: no stored credential for {account}; if it comes from {fallback}, unset it in the shell that sets it"
                 );
@@ -1792,31 +1791,61 @@ async fn prepare_auth(args: &Options, action: AuthAction) -> Result<Ready, Strin
             Ok(Ready::Done)
         }
         AuthAction::Status => {
-            println!("credential stores: {}", secrets.backend());
-            for provider in Provider::ALL {
-                // Every account the provider may be filed under, so a plan with a key of its own is
-                // visible with the name it is asked for rather than hidden behind the provider's.
-                for (account, env) in provider.accounts() {
-                    // The credential is never printed: this output is routinely pasted
-                    // into an issue. A store that could not answer says so rather than
-                    // reporting an absence it did not observe.
-                    let state = match secrets.get(account).await {
-                        Ok(Some(credential)) if !credential.is_blank() => String::from("set"),
-                        Ok(_) => String::from("not set"),
-                        Err(error) => format!("not readable ({error})"),
-                    };
-                    // An authorization has no variable: it is completed in a browser, so saying
-                    // "fallback" for it would name something that does not exist.
-                    let source = env.map_or_else(
-                        || String::from("authorized, not keyed"),
-                        |env| format!("fallback {env}"),
-                    );
-                    println!("  {account}: {state}  ({source})");
-                }
-            }
+            print_auth_status(&secrets, &config).await;
             Ok(Ready::Done)
         }
     }
+}
+
+/// Prints the credential status for every built-in provider and configured custom instance.
+async fn print_auth_status(secrets: &nanus_ports::SecretHandle, config: &NanusConfig) {
+    println!("credential stores: {}", secrets.backend());
+    for provider in Provider::ALL {
+        // Every account the provider may be filed under, so a plan with a key of its own is
+        // visible with the name it is asked for rather than hidden behind the provider's.
+        for (account, env) in provider.accounts() {
+            // The credential is never printed: this output is routinely pasted
+            // into an issue. A store that could not answer says so rather than
+            // reporting an absence it did not observe.
+            let state = match secrets.get(account).await {
+                Ok(Some(credential)) if !credential.is_blank() => String::from("set"),
+                Ok(_) => String::from("not set"),
+                Err(error) => format!("not readable ({error})"),
+            };
+            // An authorization has no variable: it is completed in a browser, so saying
+            // "fallback" for it would name something that does not exist.
+            let source = env.map_or_else(
+                || String::from("authorized, not keyed"),
+                |env| format!("fallback {env}"),
+            );
+            println!("  {account}: {state}  ({source})");
+        }
+    }
+    for name in config.providers.keys() {
+        let state = match secrets.get(name).await {
+            Ok(Some(credential)) if !credential.is_blank() => String::from("set"),
+            Ok(_) => String::from("not set"),
+            Err(error) => format!("not readable ({error})"),
+        };
+        let env = custom_credential_env(name);
+        println!("  {name}: {state}  (optional; fallback {env})");
+    }
+}
+
+/// Returns the environment variable fallback for `account`, covering built-ins and custom instances.
+fn fallback_env_for_account(account: &str, config: &NanusConfig) -> String {
+    if let Some(env) = Provider::ALL
+        .iter()
+        .flat_map(|provider| provider.accounts())
+        .find(|(name, _)| *name == account)
+        .and_then(|(_, env)| env)
+    {
+        return env.to_owned();
+    }
+    if config.providers.contains_key(account) {
+        return custom_credential_env(account);
+    }
+    String::new()
 }
 
 /// Resolves the account a *typed key* is filed under, refusing one that an authorization fills.
@@ -1824,9 +1853,9 @@ async fn prepare_auth(args: &Options, action: AuthAction) -> Result<Ready, Strin
 /// A key stored under an account an authorization owns would be a credential nothing ever reads as
 /// one, so the refusal names the command that does fill it rather than accepting the value and
 /// leaving the reader to find out at the next turn.
-fn key_account(asked: &str) -> Result<&'static str, String> {
-    let account = provider_account(asked)?;
-    match plan_of_account(account) {
+fn key_account(asked: &str, config: &NanusConfig) -> Result<String, String> {
+    let account = provider_account(asked, config)?;
+    match plan_of_account(&account) {
         Some((provider, plan)) if provider.credential_is_oauth(Some(plan)) => Err(format!(
             "{account} is filled by an authorization, not a key: run `nanus auth login {account}`"
         )),
@@ -1839,9 +1868,23 @@ fn key_account(asked: &str) -> Result<&'static str, String> {
 /// A name without a plan answers the provider's only authorizable plan, so `nanus auth login openai`
 /// is the same command as `nanus auth login openai:subscription`. A provider with several is asked
 /// for by plan, and one whose plans are all keyed is refused with the command that does store a key.
-fn authorization_target(asked: &str) -> Result<(Provider, &'static str), String> {
+fn authorization_target(
+    asked: &str,
+    config: &NanusConfig,
+) -> Result<(Provider, &'static str), String> {
     if let Some((provider, plan)) = asked.split_once(':') {
-        let provider = Provider::parse(provider).ok_or_else(|| unknown_provider(asked))?;
+        if config.providers.contains_key(provider) {
+            if plan == DEFAULT_PLAN {
+                return Err(format!(
+                    "{provider}'s {DEFAULT_PLAN} plan is reached with a key, not an authorization: \
+                     run `nanus auth set {provider}`"
+                ));
+            }
+            return Err(format!(
+                "unknown plan {plan:?} for {provider}: it offers {DEFAULT_PLAN}"
+            ));
+        }
+        let provider = Provider::parse(provider).ok_or_else(|| unknown_provider(asked, config))?;
         let plan = provider
             .plan(plan)
             .ok_or_else(|| unknown_plan(provider, plan))?;
@@ -1853,7 +1896,12 @@ fn authorization_target(asked: &str) -> Result<(Provider, &'static str), String>
         }
         return Ok((provider, plan.name));
     }
-    let provider = Provider::parse(asked).ok_or_else(|| unknown_provider(asked))?;
+    if config.providers.contains_key(asked) {
+        return Err(format!(
+            "{asked} is reached with a key, not an authorization: run `nanus auth set {asked}`"
+        ));
+    }
+    let provider = Provider::parse(asked).ok_or_else(|| unknown_provider(asked, config))?;
     let authorizable: Vec<&'static str> = provider
         .plans()
         .iter()
@@ -1891,19 +1939,31 @@ fn plan_of_account(account: &str) -> Option<(Provider, &'static str)> {
 /// own account is its name, and z.ai's coding subscription is `zai:coding`. Naming the account so a
 /// build that reads it can find it is the point — storing a key under a misspelling would be a
 /// credential nothing ever reads.
-fn provider_account(asked: &str) -> Result<&'static str, String> {
+fn provider_account(asked: &str, config: &NanusConfig) -> Result<String, String> {
     if let Some((provider, plan)) = asked.split_once(':') {
-        let Some(provider) = Provider::parse(provider) else {
-            return Err(unknown_provider(provider));
-        };
-        let Some(plan) = provider.plan(plan) else {
-            return Err(unknown_plan(provider, plan));
-        };
-        return Ok(provider.credential_account(Some(plan.name)));
+        if let Some(builtin) = Provider::parse(provider) {
+            let Some(plan) = builtin.plan(plan) else {
+                return Err(unknown_plan(builtin, plan));
+            };
+            return Ok(builtin.credential_account(Some(plan.name)).to_owned());
+        }
+        if config.providers.contains_key(provider) {
+            if plan == DEFAULT_PLAN {
+                return Ok(provider.to_owned());
+            }
+            return Err(format!(
+                "unknown plan {plan:?} for {provider}: it offers {DEFAULT_PLAN}"
+            ));
+        }
+        return Err(unknown_provider(provider, config));
     }
-    Provider::parse(asked)
-        .map(Provider::name)
-        .ok_or_else(|| unknown_provider(asked))
+    if let Some(builtin) = Provider::parse(asked) {
+        return Ok(builtin.name().to_owned());
+    }
+    if config.providers.contains_key(asked) {
+        return Ok(asked.to_owned());
+    }
+    Err(unknown_provider(asked, config))
 }
 
 /// The refusal for a plan name a provider does not offer.
@@ -1916,10 +1976,12 @@ fn unknown_plan(provider: Provider, plan: &str) -> String {
 }
 
 /// The refusal for a provider name this build does not have.
-fn unknown_provider(asked: &str) -> String {
+fn unknown_provider(asked: &str, config: &NanusConfig) -> String {
+    let mut offered = Provider::names();
+    offered.extend(config.providers.keys().map(String::as_str));
     format!(
         "unknown provider {asked:?}: this build offers {}",
-        Provider::names().join(", ")
+        offered.join(", ")
     )
 }
 
@@ -1962,10 +2024,6 @@ async fn show_config(args: &Options) -> Result<(), String> {
     // model, and what a run will actually use is the useful answer. A configuration
     // that cannot resolve is refused here, with the same sentence a run would give.
     let selection = Selection::resolve(&config).map_err(|error| error.to_string())?;
-    // The plan's own default is what a run starts at when the file names no step, so that is what
-    // is printed, not the neutral default.
-    let effort = remembered_effort.unwrap_or_else(|| selection.effort(config.reasoning_effort));
-    let effort = effort.as_str();
     let path = NanusConfig::source_path(args.config.as_deref()).map_or_else(
         |_| String::from("<unavailable>"),
         |path| path.display().to_string(),
@@ -1981,23 +2039,7 @@ async fn show_config(args: &Options) -> Result<(), String> {
     println!("config file: {path}");
     println!("nanus home: {}", home_display(home.as_deref()));
     println!("selection file: {selection_file}");
-    println!(
-        "provider: {} (plan {})",
-        selection.provider(),
-        selection.plan().name
-    );
-    println!("model: {}", selection.model());
-    println!("endpoint: {}", selection.endpoint());
-    println!("max tokens: {}", max_tokens_display(&config, &selection));
-    if selection.provider().effort_applies() {
-        println!("reasoning effort: {effort}");
-    } else {
-        // An inert knob is named as inert rather than printed as though it were sent.
-        println!(
-            "reasoning effort: {effort} (not sent to {})",
-            selection.provider()
-        );
-    }
+    print_provider_summary(&config, &selection, remembered_effort);
     println!("approval policy: {}", config.approval_policy);
     println!("approved tools: {}", approved_tools_display(&config));
     println!("sandbox mode: {:?}", config.sandbox_mode);
@@ -2032,19 +2074,117 @@ async fn show_config(args: &Options) -> Result<(), String> {
         "service log: {}",
         resolved(&crate::service::log_path(&config, None))
     );
-    let source = selection.credential_env().map_or_else(
-        || String::from("authorized, not keyed"),
-        |env| format!("fallback {env}"),
-    );
     println!(
-        "credential: {credential} for {} ({source})",
-        selection.credential_account()
+        "credential: {}",
+        credential_summary(&selection, &credential)
     );
     println!(
         "credential service: {}",
         credential_service_display(&config)
     );
     Ok(())
+}
+
+/// Prints the resolved provider, model, endpoint, token budget, effort, and custom-instance knobs.
+fn print_provider_summary(
+    config: &NanusConfig,
+    selection: &Selection,
+    remembered_effort: Option<nanus_ports::ReasoningEffort>,
+) {
+    println!("provider: {}", provider_display(selection));
+    println!("model: {}", selection.model());
+    println!("endpoint: {}", selection.endpoint());
+    println!("max tokens: {}", max_tokens_display(config, selection));
+    println!(
+        "reasoning effort: {}",
+        reasoning_effort_display(config, selection, remembered_effort)
+    );
+    if matches!(selection.provider(), ProviderId::Custom(_)) {
+        let usage = if selection.stream_usage() {
+            "on"
+        } else {
+            "off (stream_options omitted)"
+        };
+        println!("stream usage: {usage}");
+        if !selection.headers().is_empty() {
+            println!("headers: {}", headers_display(selection));
+        }
+    }
+}
+
+/// Renders the `provider:` line for `nanus config`.
+fn provider_display(selection: &Selection) -> String {
+    match selection.provider() {
+        ProviderId::Builtin(_) => {
+            format!("{} (plan {})", selection.provider(), selection.plan_name())
+        }
+        ProviderId::Custom(_) => format!(
+            "{} (plan {}, type openai-chat-completions)",
+            selection.provider(),
+            selection.plan_name()
+        ),
+    }
+}
+
+/// Renders the `reasoning effort:` line for `nanus config`.
+fn reasoning_effort_display(
+    config: &NanusConfig,
+    selection: &Selection,
+    remembered_effort: Option<nanus_ports::ReasoningEffort>,
+) -> String {
+    match selection.provider() {
+        ProviderId::Builtin(provider) => {
+            let effort =
+                remembered_effort.unwrap_or_else(|| selection.effort(config.reasoning_effort));
+            if provider.effort_applies() {
+                effort.as_str().to_owned()
+            } else {
+                format!("{} (not sent to {provider})", effort.as_str())
+            }
+        }
+        ProviderId::Custom(name) => {
+            // Only apply a remembered effort when this instance actually configures effort steps;
+            // mirrors `Pending::start` so `nanus config` never claims an omitted field is sent.
+            selection
+                .optional_effort(config.reasoning_effort)
+                .map_or_else(
+                    || format!("unset (not sent to {name})"),
+                    |configured| remembered_effort.unwrap_or(configured).as_str().to_owned(),
+                )
+        }
+    }
+}
+
+/// Renders custom HTTP header names for `nanus config`, never exposing header values.
+fn headers_display(selection: &Selection) -> String {
+    if selection.headers().is_empty() {
+        return String::from("none");
+    }
+    selection
+        .headers()
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Renders the `credential:` line for `nanus config`.
+fn credential_summary(selection: &Selection, credential: &str) -> String {
+    let source = if selection.requires_credential() {
+        selection.credential_env().map_or_else(
+            || String::from("authorized, not keyed"),
+            |env| format!("fallback {env}"),
+        )
+    } else {
+        selection.credential_env().map_or_else(
+            || String::from("optional"),
+            |env| format!("optional; fallback {env}"),
+        )
+    };
+    format!(
+        "{credential} for {} ({source})",
+        selection.credential_account()
+    )
 }
 
 /// Renders the nanus home a run would use, or says it cannot be named.
@@ -2118,7 +2258,14 @@ async fn credential_state(
 
 /// Renders the token budget, naming the provider's ceiling when it caps it.
 fn max_tokens_display(config: &NanusConfig, selection: &Selection) -> String {
-    let ceiling = selection.max_output_tokens();
+    let Some(ceiling) = selection.max_output_tokens() else {
+        return selection
+            .configured_max_tokens(config.max_tokens)
+            .map_or_else(
+                || String::from("unset (provider default; not sent)"),
+                |max_tokens| format!("{max_tokens} (no declared provider ceiling)"),
+            );
+    };
     let Some(max_tokens) = config.max_tokens else {
         return format!("{ceiling} (the model's ceiling; unset)");
     };
@@ -2137,6 +2284,9 @@ fn max_tokens_display(config: &NanusConfig, selection: &Selection) -> String {
 /// ceiling and a margin; a model with no documented window keeps the conservative default.
 fn context_budget_display(config: &NanusConfig, selection: &Selection) -> String {
     let dropped = "older turns are dropped past it";
+    if let Some(budget) = selection.instance_context_budget() {
+        return format!("{budget} estimated tokens (provider instance; {dropped})");
+    }
     if let Some(budget) = config.context_budget {
         return format!("{budget} estimated tokens ({dropped})");
     }
@@ -3181,31 +3331,97 @@ mod tests {
     /// A credential name is a provider, or `provider:plan` for a plan with a key of its own.
     #[test]
     fn a_credential_name_resolves_to_its_account() {
-        assert_eq!(provider_account("zai").ok(), Some("zai"));
+        let mut config = NanusConfig::default();
+        config.providers.insert(
+            String::from("openrouter"),
+            nanus_adapter_config::CustomProviderConfig {
+                kind: nanus_adapter_config::CustomProviderKind::OpenAiChatCompletions,
+                base_url: String::from("https://openrouter.ai/api/v1"),
+                model: Some(String::from("openai/gpt-4o")),
+                models: Vec::new(),
+                max_tokens: None,
+                context_budget: None,
+                reasoning_effort: None,
+                stream_usage: true,
+                headers: std::collections::BTreeMap::new(),
+            },
+        );
+        assert_eq!(
+            provider_account("zai", &config).ok().as_deref(),
+            Some("zai")
+        );
         // z.ai's coding subscription has an account of its own.
-        assert_eq!(provider_account("zai:coding").ok(), Some("zai:coding"));
+        assert_eq!(
+            provider_account("zai:coding", &config).ok().as_deref(),
+            Some("zai:coding")
+        );
         // A plan that shares the provider's key resolves to the provider's own account.
-        assert_eq!(provider_account("openai:api").ok(), Some("openai"));
+        assert_eq!(
+            provider_account("openai:api", &config).ok().as_deref(),
+            Some("openai")
+        );
         // And a plan with a credential of its own names its account.
         assert_eq!(
-            provider_account("openai:subscription").ok(),
+            provider_account("openai:subscription", &config)
+                .ok()
+                .as_deref(),
             Some("openai:subscription")
         );
-        // A name this build does not have is refused by name.
-        assert!(provider_account("gemini").is_err());
-        assert!(provider_account("zai:enterprise").is_err());
+        // Configured custom instances resolve under `<name>` and `<name>:api`, and refuse unknown plans.
+        assert_eq!(
+            provider_account("openrouter", &config).ok().as_deref(),
+            Some("openrouter")
+        );
+        assert_eq!(
+            provider_account("openrouter:api", &config).ok().as_deref(),
+            Some("openrouter")
+        );
+        assert!(provider_account("openrouter:coding", &config).is_err());
+        assert_eq!(
+            fallback_env_for_account("openrouter", &config),
+            "OPENROUTER_API_KEY"
+        );
+        // A name this build does not have is refused by name, listing both built-ins and custom instances.
+        let unknown = provider_account("gemini", &config).expect_err("unknown provider");
+        assert!(unknown.contains("openrouter"), "{unknown}");
+        assert!(provider_account("zai:enterprise", &config).is_err());
     }
 
     /// A key is not filed under an account an authorization fills, and the refusal says where to go.
     #[test]
     fn a_key_is_refused_for_an_authorized_account() {
+        let mut config = NanusConfig::default();
+        config.providers.insert(
+            String::from("ollama"),
+            nanus_adapter_config::CustomProviderConfig {
+                kind: nanus_adapter_config::CustomProviderKind::OpenAiChatCompletions,
+                base_url: String::from("http://127.0.0.1:11434/v1"),
+                model: Some(String::from("qwen2.5-coder:32b")),
+                models: Vec::new(),
+                max_tokens: None,
+                context_budget: None,
+                reasoning_effort: None,
+                stream_usage: true,
+                headers: std::collections::BTreeMap::new(),
+            },
+        );
         // z.ai's coding plan takes a key of its own, so a key is exactly what it wants.
-        assert_eq!(key_account("zai:coding").ok(), Some("zai:coding"));
-        assert_eq!(key_account("deepseek").ok(), Some("deepseek"));
+        assert_eq!(
+            key_account("zai:coding", &config).ok().as_deref(),
+            Some("zai:coding")
+        );
+        assert_eq!(
+            key_account("deepseek", &config).ok().as_deref(),
+            Some("deepseek")
+        );
+        assert_eq!(
+            key_account("ollama", &config).ok().as_deref(),
+            Some("ollama")
+        );
         // `openai:subscription` is filled by a token set: a typed key there would be a credential
         // nothing reads as a key.
         let refused =
-            key_account("openai:subscription").expect_err("an authorization is not keyed");
+            key_account("openai:subscription", &config).expect_err("an authorization is not keyed");
         assert!(refused.contains("authorization"), "{refused}");
         assert!(refused.contains("nanus auth login"), "{refused}");
     }
@@ -3213,28 +3429,125 @@ mod tests {
     /// An authorization names a plan that takes one, and a bare provider answers its only one.
     #[test]
     fn an_authorization_resolves_to_the_plan_that_takes_one() {
+        let mut config = NanusConfig::default();
+        config.providers.insert(
+            String::from("ollama"),
+            nanus_adapter_config::CustomProviderConfig {
+                kind: nanus_adapter_config::CustomProviderKind::OpenAiChatCompletions,
+                base_url: String::from("http://127.0.0.1:11434/v1"),
+                model: Some(String::from("qwen2.5-coder:32b")),
+                models: Vec::new(),
+                max_tokens: None,
+                context_budget: None,
+                reasoning_effort: None,
+                stream_usage: true,
+                headers: std::collections::BTreeMap::new(),
+            },
+        );
         // `openai` offers one authorizable plan, so the plan may be left off.
         let (provider, plan) =
-            authorization_target("openai").expect("openai authorizes a subscription");
+            authorization_target("openai", &config).expect("openai authorizes a subscription");
         assert_eq!(provider, Provider::OpenAi);
         assert_eq!(plan, "subscription");
         // And naming it resolves to the same account.
         let (provider, plan) =
-            authorization_target("openai:subscription").expect("the plan is named");
+            authorization_target("openai:subscription", &config).expect("the plan is named");
         assert_eq!(
             provider.credential_account(Some(plan)),
             "openai:subscription"
         );
 
         // A provider whose plans are keyed is refused with the command that does store one.
-        let refused = authorization_target("zai").expect_err("z.ai is keyed");
+        let refused = authorization_target("zai", &config).expect_err("z.ai is keyed");
         assert!(refused.contains("nanus auth set zai"), "{refused}");
         // Naming a keyed plan says the same rather than starting a flow for it.
-        let refused = authorization_target("zai:coding").expect_err("the coding plan takes a key");
+        let refused =
+            authorization_target("zai:coding", &config).expect_err("the coding plan takes a key");
         assert!(refused.contains("nanus auth set zai:coding"), "{refused}");
+        // Custom instances are refused with guidance to use `nanus auth set`.
+        let refused = authorization_target("ollama", &config).expect_err("custom is keyed");
+        assert!(refused.contains("nanus auth set ollama"), "{refused}");
+        let refused = authorization_target("ollama:api", &config).expect_err("custom is keyed");
+        assert!(refused.contains("nanus auth set ollama"), "{refused}");
         // A name this build does not have is refused by name, as `auth set` refuses it.
-        assert!(authorization_target("gemini").is_err());
-        assert!(authorization_target("openai:enterprise").is_err());
+        assert!(authorization_target("gemini", &config).is_err());
+        assert!(authorization_target("openai:enterprise", &config).is_err());
+    }
+
+    #[test]
+    fn custom_provider_config_display_redacts_header_values_and_omits_stale_effort() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert(
+            String::from("HTTP-Referer"),
+            String::from("https://secret-val.example"),
+        );
+        headers.insert(String::from("X-Title"), String::from("top-secret-title"));
+
+        let mut config = NanusConfig {
+            provider: Some(String::from("openrouter")),
+            ..NanusConfig::default()
+        };
+        config.providers.insert(
+            String::from("openrouter"),
+            nanus_adapter_config::CustomProviderConfig {
+                kind: nanus_adapter_config::CustomProviderKind::OpenAiChatCompletions,
+                base_url: String::from("https://openrouter.ai/api/v1"),
+                model: Some(String::from("openai/gpt-4o")),
+                models: Vec::new(),
+                max_tokens: None,
+                context_budget: Some(32_000),
+                reasoning_effort: None,
+                stream_usage: false,
+                headers,
+            },
+        );
+        let selection = Selection::resolve(&config).expect("resolves");
+        assert_eq!(
+            provider_display(&selection),
+            "openrouter (plan api, type openai-chat-completions)"
+        );
+        assert_eq!(
+            max_tokens_display(&config, &selection),
+            "unset (provider default; not sent)"
+        );
+        assert_eq!(
+            context_budget_display(&config, &selection),
+            "32000 estimated tokens (provider instance; older turns are dropped past it)"
+        );
+        // Stale remembered effort is not reported when reasoning_effort is unset.
+        assert_eq!(
+            reasoning_effort_display(
+                &config,
+                &selection,
+                Some(nanus_ports::ReasoningEffort::High)
+            ),
+            "unset (not sent to openrouter)"
+        );
+        let hdrs = headers_display(&selection);
+        assert_eq!(hdrs, "HTTP-Referer, X-Title");
+        assert!(!hdrs.contains("secret"), "{hdrs}");
+        assert_eq!(
+            credential_summary(&selection, "not set"),
+            "not set for openrouter (optional; fallback OPENROUTER_API_KEY)"
+        );
+
+        // When max_tokens and reasoning_effort are configured, both are shown and remembered effort applies.
+        let instance = config.providers.get_mut("openrouter").expect("instance");
+        instance.max_tokens = Some(4096);
+        instance.reasoning_effort = Some(nanus_adapter_config::ReasoningEffort::Low);
+        let selection = Selection::resolve(&config).expect("resolves");
+        assert_eq!(
+            max_tokens_display(&config, &selection),
+            "4096 (no declared provider ceiling)"
+        );
+        assert_eq!(
+            reasoning_effort_display(
+                &config,
+                &selection,
+                Some(nanus_ports::ReasoningEffort::High)
+            ),
+            "high"
+        );
     }
 
     /// `nanus config` names the file a run reads and writes, applies the record a run would start

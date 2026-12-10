@@ -1,5 +1,7 @@
 //! HTTP response ownership and opt-in bounds before JSON decoding.
-use crate::{Decoder, EventStream, OpenAiError, Vendor};
+use std::borrow::Cow;
+
+use crate::{Decoder, EventStream, OpenAiError};
 use futures::StreamExt as _;
 use nanus_ports::{LlmEvent, LlmResult, ResponseFrames, ResponseLimits};
 
@@ -13,7 +15,7 @@ mod replay_tests;
 pub fn decode(
     response: reqwest::Response,
     host: String,
-    vendor: Vendor,
+    provider: Cow<'static, str>,
     mut accumulator: Decoder,
     limits: Option<ResponseLimits>,
 ) -> EventStream {
@@ -21,7 +23,9 @@ pub fn decode(
     if !status.is_success() {
         let stream = futures::stream::once(error_body(response, limits)).map(move |body| {
             LlmEvent::Error(match body {
-                Ok(body) => OpenAiError::status(vendor, status.as_u16(), body).to_string(),
+                Ok(body) => {
+                    OpenAiError::status_named(provider.clone(), status.as_u16(), body).to_string()
+                }
                 Err(error) => error.to_string(),
             })
         });

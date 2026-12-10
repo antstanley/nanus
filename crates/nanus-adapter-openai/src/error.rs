@@ -3,6 +3,8 @@
 //! The core never sees a `reqwest::Error`: every vendor failure is translated here
 //! so the domain depends on vocabulary it owns.
 
+use std::borrow::Cow;
+
 use crate::config::Vendor;
 
 /// Failures this adapter can report.
@@ -50,8 +52,8 @@ pub enum OpenAiError {
     /// The service answered with a non-success status.
     #[error("{provider} returned HTTP {status}: {body}")]
     Status {
-        /// The provider that answered.
-        provider: &'static str,
+        /// The provider (or custom instance) that answered.
+        provider: Cow<'static, str>,
         /// The numeric status code.
         status: u16,
         /// A truncated body, carrying the provider's own message.
@@ -102,10 +104,24 @@ impl OpenAiError {
         }
     }
 
-    /// Builds an [`OpenAiError::Status`].
+    /// Builds an [`OpenAiError::Status`] for a built-in vendor.
+    #[cfg(test)]
     pub(crate) const fn status(vendor: Vendor, status: u16, body: String) -> Self {
         Self::Status {
-            provider: vendor.as_str(),
+            provider: Cow::Borrowed(vendor.as_str()),
+            status,
+            body,
+        }
+    }
+
+    /// Builds an [`OpenAiError::Status`] naming a specific provider or custom instance label.
+    pub(crate) fn status_named(
+        provider: impl Into<Cow<'static, str>>,
+        status: u16,
+        body: String,
+    ) -> Self {
+        Self::Status {
+            provider: provider.into(),
             status,
             body,
         }

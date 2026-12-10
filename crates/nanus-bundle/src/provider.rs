@@ -32,11 +32,15 @@
 //! provider gets that provider's host and model. This is where "which model" is
 //! decided, and the one place a configuration's meaning is written down.
 
-use nanus_adapter_config::NanusConfig;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use nanus_adapter_config::{CustomProviderConfig, NanusConfig};
 use nanus_adapter_deepseek::{
     self as deepseek, DEFAULT_MAX_OUTPUT_TOKENS as DEEPSEEK_MAX_OUTPUT_TOKENS,
 };
 use nanus_adapter_openai::{Protocol, Vendor};
+use nanus_adapter_secret::EnvBackend;
 
 use crate::error::BundleError;
 
@@ -45,6 +49,15 @@ pub const DEFAULT_PLAN: &str = "api";
 
 /// The provider the composition uses when a configuration names none.
 pub const DEFAULT_PROVIDER: Provider = Provider::DeepSeek;
+
+/// Maximum byte length of a custom `[providers.<name>]` key.
+pub const MAX_CUSTOM_PROVIDER_NAME_BYTES: usize = 64;
+
+/// Maximum number of configured model ids under `[providers.<name>].models`.
+pub const MAX_CONFIGURED_MODELS: usize = 32;
+
+/// Maximum byte length of a model identifier.
+pub const MAX_MODEL_ID_BYTES: usize = 256;
 
 /// One provider this build can talk to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -433,13 +446,286 @@ impl core::fmt::Display for Provider {
     }
 }
 
+/// Identifies any selectable provider: compiled-in or configured under `[providers.<name>]`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderId {
+    /// One of the five compiled-in providers.
+    Builtin(Provider),
+    /// A named instance defined under `[providers.<name>]`.
+    Custom(String),
+}
+
+impl ProviderId {
+    /// Returns the provider's name as written in `config.toml` and `/provider`.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Builtin(provider) => provider.name(),
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+
+    /// Returns the compiled-in [`Provider`] when this id names one.
+    #[must_use]
+    pub const fn as_builtin(&self) -> Option<Provider> {
+        match self {
+            Self::Builtin(provider) => Some(*provider),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// Returns `true` when this id names a configured `[providers.<name>]` instance.
+    #[must_use]
+    pub const fn is_custom(&self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+}
+
+impl PartialEq<Provider> for ProviderId {
+    fn eq(&self, other: &Provider) -> bool {
+        matches!(self, Self::Builtin(builtin) if builtin == other)
+    }
+}
+
+impl core::fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// One plan of a selectable provider, as exposed to the link catalogue and CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanEntry {
+    /// Plan name (for example `"api"`, `"coding"`, `"subscription"`).
+    pub name: String,
+    /// Default model id for this plan, when one is defined.
+    pub model: Option<String>,
+    /// Reason this build refuses the plan, when refused.
+    pub refused: Option<String>,
+}
+
+/// One selectable provider (built-in or configured custom instance) in the catalogue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderEntry {
+    /// Provider name as written in `config.toml` and `/provider`.
+    pub name: String,
+    /// Derived or built-in environment variable fallback (for example `"OLLAMA_API_KEY"`).
+    pub credential_env: String,
+    /// Plans offered by this provider, default first.
+    pub plans: Vec<PlanEntry>,
+}
+
+/// Returns `true` when `name` is usable as a `[providers.<name>]` key and does not collide with a
+/// compiled-in provider name.
+#[must_use]
+pub fn valid_custom_provider_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_CUSTOM_PROVIDER_NAME_BYTES {
+        return false;
+    }
+    let starts = name
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let allowed = name.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+    });
+    starts && allowed && Provider::parse(name).is_none()
+}
+
+/// Returns the environment variable fallback derived for a custom provider account name
+/// (`openrouter` -> `OPENROUTER_API_KEY`, `my-vllm` -> `MY_VLLM_API_KEY`).
+#[must_use]
+pub fn custom_credential_env(account: &str) -> String {
+    EnvBackend::variable(account)
+}
+
+/// Returns `true` when `id` is a trimmed, non-empty model id within [`MAX_MODEL_ID_BYTES`] and
+/// free of ASCII control characters.
+#[must_use]
+pub fn valid_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id == id.trim()
+        && id.len() <= MAX_MODEL_ID_BYTES
+        && !id.chars().any(char::is_control)
+}
+
+/// Validates every configured `[providers.<name>]` definition before resolution or composition.
+///
+/// # Errors
+///
+/// Returns [`BundleError::Config`] when an instance name is invalid or collides with a built-in
+/// provider, when a derived environment variable collides with a built-in or sibling custom
+/// provider, or when `base_url`, `model`, `models`, `max_tokens`, `context_budget`, or `headers`
+/// fails validation.
+pub fn validate_custom_providers(
+    providers: &BTreeMap<String, CustomProviderConfig>,
+) -> Result<(), BundleError> {
+    let builtin_envs: BTreeMap<&'static str, &'static str> = Provider::ALL
+        .iter()
+        .flat_map(|provider| {
+            provider
+                .accounts()
+                .into_iter()
+                .filter_map(|(account, env)| env.map(|var| (var, account)))
+        })
+        .collect();
+    let mut custom_envs: BTreeMap<String, &str> = BTreeMap::new();
+    for (name, instance) in providers {
+        validate_custom_name(name, &builtin_envs, &mut custom_envs)?;
+        validate_custom_instance(name, instance)?;
+    }
+    Ok(())
+}
+
+/// Validates one custom provider name and checks its derived environment variable for collisions.
+fn validate_custom_name<'a>(
+    name: &'a str,
+    builtin_envs: &BTreeMap<&'static str, &'static str>,
+    custom_envs: &mut BTreeMap<String, &'a str>,
+) -> Result<(), BundleError> {
+    if Provider::parse(name).is_some() {
+        return Err(BundleError::config(format!(
+            "providers.{name}: built-in provider name {name:?} cannot be redefined"
+        )));
+    }
+    if !valid_custom_provider_name(name) {
+        return Err(BundleError::config(format!(
+            "providers.{name}: invalid provider name {name:?}; use 1..={MAX_CUSTOM_PROVIDER_NAME_BYTES} \
+             lowercase ASCII letters, digits, `-` or `_`, starting with a letter or digit"
+        )));
+    }
+    let env = EnvBackend::variable(name);
+    if let Some(account) = builtin_envs.get(env.as_str()) {
+        return Err(BundleError::config(format!(
+            "providers.{name}: derived credential variable {env} collides with built-in account {account:?}"
+        )));
+    }
+    if let Some(other) = custom_envs.insert(env.clone(), name) {
+        return Err(BundleError::config(format!(
+            "providers.{name}: derived credential variable {env} collides with providers.{other}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates the fields of one `[providers.<name>]` entry.
+fn validate_custom_instance(
+    name: &str,
+    instance: &CustomProviderConfig,
+) -> Result<(), BundleError> {
+    if !nanus_adapter_openai::valid_base_url(&instance.base_url) {
+        return Err(BundleError::config(format!(
+            "providers.{name}.base_url: {:?} must be an absolute http:// or https:// URL with a non-empty host",
+            instance.base_url
+        )));
+    }
+    if let Some(model) = instance.model.as_deref()
+        && !valid_model_id(model)
+    {
+        return Err(BundleError::config(format!(
+            "providers.{name}.model: {model:?} must be trimmed, non-empty, at most \
+             {MAX_MODEL_ID_BYTES} bytes, and contain no control characters"
+        )));
+    }
+    if instance.models.len() > MAX_CONFIGURED_MODELS {
+        return Err(BundleError::config(format!(
+            "providers.{name}.models: at most {MAX_CONFIGURED_MODELS} models may be configured"
+        )));
+    }
+    for model in &instance.models {
+        if !valid_model_id(model) {
+            return Err(BundleError::config(format!(
+                "providers.{name}.models: {model:?} must be trimmed, non-empty, at most \
+                 {MAX_MODEL_ID_BYTES} bytes, and contain no control characters"
+            )));
+        }
+    }
+    if instance.max_tokens == Some(0) {
+        return Err(BundleError::config(format!(
+            "providers.{name}.max_tokens: must be greater than zero"
+        )));
+    }
+    if instance.context_budget == Some(0) {
+        return Err(BundleError::config(format!(
+            "providers.{name}.context_budget: must be greater than zero"
+        )));
+    }
+    let header_pairs: Vec<(String, String)> = instance
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Err(error) = nanus_adapter_openai::validate_extra_headers(&header_pairs) {
+        return Err(BundleError::config(format!(
+            "providers.{name}.headers: {error}"
+        )));
+    }
+    Ok(())
+}
+
+/// Builds the full selectable provider catalogue: built-ins first, then configured custom instances.
+#[must_use]
+pub fn catalogue_for(providers: &BTreeMap<String, CustomProviderConfig>) -> Vec<ProviderEntry> {
+    let mut entries: Vec<ProviderEntry> = Provider::ALL
+        .iter()
+        .map(|provider| ProviderEntry {
+            name: provider.name().to_owned(),
+            credential_env: provider.env_var().to_owned(),
+            plans: provider
+                .plans()
+                .iter()
+                .map(|plan| PlanEntry {
+                    name: plan.name.to_owned(),
+                    model: plan.model.map(str::to_owned),
+                    refused: plan.refusal.map(str::to_owned),
+                })
+                .collect(),
+        })
+        .collect();
+    for (name, instance) in providers {
+        let default_model = instance
+            .model
+            .clone()
+            .or_else(|| instance.models.first().cloned());
+        entries.push(ProviderEntry {
+            name: name.clone(),
+            credential_env: EnvBackend::variable(name),
+            plans: vec![PlanEntry {
+                name: DEFAULT_PLAN.to_owned(),
+                model: default_model,
+                refused: None,
+            }],
+        });
+    }
+    entries
+}
+
+/// Collects the offered models for a custom instance, default model first, deduplicated.
+fn custom_models(instance: &CustomProviderConfig) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut models = Vec::new();
+    for model in instance.model.iter().chain(instance.models.iter()) {
+        if seen.insert(model.as_str()) {
+            models.push(model.clone());
+        }
+    }
+    models
+}
+
 /// What a configuration resolves to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
-    provider: Provider,
-    plan: Plan,
+    provider: ProviderId,
+    builtin_plan: Option<Plan>,
+    plan_name: String,
     model: String,
+    models: Vec<String>,
     endpoint: String,
+    instance_max_tokens: Option<u32>,
+    instance_context_budget: Option<u32>,
+    instance_effort: Option<nanus_adapter_config::ReasoningEffort>,
+    stream_usage: bool,
+    headers: BTreeMap<String, String>,
 }
 
 impl Selection {
@@ -448,10 +734,30 @@ impl Selection {
     ///
     /// # Errors
     ///
-    /// Returns [`BundleError::Config`] for a provider or plan this build does not
-    /// offer, for a plan it cannot use, and for an endpoint that is not absolute.
+    /// Returns [`BundleError::Config`] for invalid custom provider definitions, for a provider or
+    /// plan this build does not offer, for a plan it cannot use, for a missing model, and for an
+    /// endpoint that is not absolute.
     pub fn resolve(config: &NanusConfig) -> Result<Self, BundleError> {
-        let provider = Self::resolve_provider(config)?;
+        validate_custom_providers(&config.providers)?;
+        let Some(name) = config.provider.as_deref() else {
+            return Self::resolve_builtin(config, DEFAULT_PROVIDER);
+        };
+        if let Some(provider) = Provider::parse(name) {
+            return Self::resolve_builtin(config, provider);
+        }
+        if let Some(instance) = config.providers.get(name) {
+            return Self::resolve_custom(config, name, instance);
+        }
+        let mut offered = Provider::names();
+        offered.extend(config.providers.keys().map(String::as_str));
+        Err(BundleError::config(format!(
+            "unknown provider {name:?}: this build offers {}",
+            offered.join(", ")
+        )))
+    }
+
+    /// Resolves one of the five compiled-in providers.
+    fn resolve_builtin(config: &NanusConfig, provider: Provider) -> Result<Self, BundleError> {
         let plan = Self::resolve_plan(config, provider)?;
         let endpoint = config
             .base_url
@@ -471,23 +777,72 @@ impl Selection {
             return Err(BundleError::config(String::from("no model is configured")));
         }
         Ok(Self {
-            provider,
-            plan,
+            provider: ProviderId::Builtin(provider),
+            builtin_plan: Some(plan),
+            plan_name: plan.name.to_owned(),
             model,
+            models: provider
+                .models()
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
             endpoint,
+            instance_max_tokens: None,
+            instance_context_budget: None,
+            instance_effort: None,
+            stream_usage: true,
+            headers: BTreeMap::new(),
         })
     }
 
-    /// Resolves which provider is selected.
-    fn resolve_provider(config: &NanusConfig) -> Result<Provider, BundleError> {
-        let Some(name) = config.provider.as_deref() else {
-            return Ok(DEFAULT_PROVIDER);
-        };
-        Provider::parse(name).ok_or_else(|| {
-            BundleError::config(format!(
-                "unknown provider {name:?}: this build offers {}",
-                Provider::names().join(", ")
-            ))
+    /// Resolves a configured `[providers.<name>]` instance.
+    fn resolve_custom(
+        config: &NanusConfig,
+        name: &str,
+        instance: &CustomProviderConfig,
+    ) -> Result<Self, BundleError> {
+        let plan = config.plan.as_deref().unwrap_or(DEFAULT_PLAN);
+        if plan != DEFAULT_PLAN {
+            return Err(BundleError::config(format!(
+                "unknown plan {plan:?} for {name}: it offers {DEFAULT_PLAN}"
+            )));
+        }
+        let endpoint = config
+            .base_url
+            .clone()
+            .unwrap_or_else(|| instance.base_url.clone());
+        if !nanus_adapter_openai::valid_base_url(&endpoint) {
+            return Err(BundleError::config(format!(
+                "the endpoint {endpoint:?} is not an absolute http:// or https:// URL"
+            )));
+        }
+        let model = config
+            .model
+            .clone()
+            .or_else(|| instance.model.clone())
+            .or_else(|| instance.models.first().cloned())
+            .ok_or_else(|| {
+                BundleError::config(format!(
+                    "no model is configured for provider {name:?}: set `model` or `models` under [providers.{name}]"
+                ))
+            })?;
+        if !valid_model_id(&model) {
+            return Err(BundleError::config(format!(
+                "invalid model {model:?} for provider {name:?}"
+            )));
+        }
+        Ok(Self {
+            provider: ProviderId::Custom(name.to_owned()),
+            builtin_plan: None,
+            plan_name: DEFAULT_PLAN.to_owned(),
+            model,
+            models: custom_models(instance),
+            endpoint,
+            instance_max_tokens: instance.max_tokens,
+            instance_context_budget: instance.context_budget,
+            instance_effort: instance.reasoning_effort,
+            stream_usage: instance.stream_usage,
+            headers: instance.headers.clone(),
         })
     }
 
@@ -514,25 +869,48 @@ impl Selection {
     pub fn default_for(provider: Provider) -> Self {
         let plan = *provider.default_plan();
         Self {
-            provider,
-            plan,
+            provider: ProviderId::Builtin(provider),
+            builtin_plan: Some(plan),
+            plan_name: plan.name.to_owned(),
             model: plan
                 .model
                 .map_or_else(|| provider.default_model().to_owned(), str::to_owned),
+            models: provider
+                .models()
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
             endpoint: plan.endpoint.to_owned(),
+            instance_max_tokens: None,
+            instance_context_budget: None,
+            instance_effort: None,
+            stream_usage: true,
+            headers: BTreeMap::new(),
         }
     }
 
-    /// Returns the provider.
+    /// Returns the selected provider identifier (built-in or custom instance).
     #[must_use]
-    pub const fn provider(&self) -> Provider {
-        self.provider
+    pub const fn provider(&self) -> &ProviderId {
+        &self.provider
     }
 
-    /// Returns the plan in force.
+    /// Returns the selected provider's name.
     #[must_use]
-    pub const fn plan(&self) -> &Plan {
-        &self.plan
+    pub fn provider_name(&self) -> &str {
+        self.provider.name()
+    }
+
+    /// Returns the plan name in force (`"api"` for custom instances).
+    #[must_use]
+    pub fn plan_name(&self) -> &str {
+        &self.plan_name
+    }
+
+    /// Returns the compiled-in [`Plan`] when this selection is for a built-in provider.
+    #[must_use]
+    pub const fn builtin_plan(&self) -> Option<&Plan> {
+        self.builtin_plan.as_ref()
     }
 
     /// Returns the model a request will name.
@@ -547,29 +925,33 @@ impl Selection {
         &self.endpoint
     }
 
+    /// Returns whether this selection's provider accepts free-form `/model <id>` values.
+    #[must_use]
+    pub const fn allows_custom_models(&self) -> bool {
+        self.provider.is_custom()
+    }
+
     /// Returns the shape that endpoint serves, for the adapters that speak both.
-    ///
-    /// Read from the plan rather than from the credential: an authorization is not what makes an
-    /// endpoint speak the Responses API, which is why a subscription reached through a gateway is
-    /// still a subscription request. A plan that names no shape is served by an adapter with one of
-    /// its own, which is not consulted here, so the `OpenAI`-compatible default answers instead.
     #[must_use]
     pub const fn protocol(&self) -> Protocol {
-        match self.plan.protocol {
-            Some(protocol) => protocol,
-            None => Protocol::ChatCompletions,
+        match self.builtin_plan {
+            Some(Plan {
+                protocol: Some(protocol),
+                ..
+            }) => protocol,
+            _ => Protocol::ChatCompletions,
         }
     }
 
-    /// Returns the effort to start at: the configuration's step when it names one, then the
-    /// plan's own default, then the neutral default.
+    /// Returns the effort to start at for a built-in provider: the configuration's step when it
+    /// names one, then the plan's own default, then the neutral default.
     #[must_use]
     pub fn effort(
         &self,
         configured: Option<nanus_adapter_config::ReasoningEffort>,
     ) -> nanus_ports::ReasoningEffort {
         let plan_effort = if self.provider == Provider::Zai
-            && self.plan.name == DEFAULT_PLAN
+            && self.plan_name == DEFAULT_PLAN
             && (self.endpoint.trim_end_matches('/') != nanus_adapter_openai::ZAI_BASE_URL
                 || !matches!(
                     self.model.as_str(),
@@ -577,7 +959,7 @@ impl Selection {
                 )) {
             None
         } else {
-            self.plan.effort
+            self.builtin_plan.and_then(|plan| plan.effort)
         };
         configured
             .map(nanus_adapter_config::ReasoningEffort::to_port)
@@ -585,94 +967,163 @@ impl Selection {
             .unwrap_or_else(|| nanus_adapter_config::ReasoningEffort::default().to_port())
     }
 
+    /// Returns the reasoning effort for a custom instance when explicitly configured (per-instance
+    /// or top-level), or `None` when omitted. For built-in providers, returns `Some(self.effort)`.
+    #[must_use]
+    pub fn optional_effort(
+        &self,
+        configured: Option<nanus_adapter_config::ReasoningEffort>,
+    ) -> Option<nanus_ports::ReasoningEffort> {
+        if self.provider.is_custom() {
+            self.instance_effort
+                .or(configured)
+                .map(nanus_adapter_config::ReasoningEffort::to_port)
+        } else {
+            Some(self.effort(configured))
+        }
+    }
+
+    /// Returns `true` when `reasoning_effort` reaches this selection's provider.
+    #[must_use]
+    pub fn effort_applies(
+        &self,
+        configured: Option<nanus_adapter_config::ReasoningEffort>,
+    ) -> bool {
+        match self.provider {
+            ProviderId::Builtin(provider) => provider.effort_applies(),
+            ProviderId::Custom(_) => self.optional_effort(configured).is_some(),
+        }
+    }
+
     /// Returns the models a client may switch this run between.
     #[must_use]
-    pub const fn models(&self) -> &'static [&'static str] {
-        self.provider.models()
+    pub fn models(&self) -> &[String] {
+        &self.models
     }
 
     /// Returns the account a credential is filed under.
-    ///
-    /// The provider's own name, or the plan's own account when it takes one: z.ai's coding
-    /// subscription is `zai:coding`, so storing an API key does not satisfy it.
     #[must_use]
-    pub fn credential_account(&self) -> &'static str {
-        self.plan
-            .credential
+    pub fn credential_account(&self) -> &str {
+        self.builtin_plan
+            .and_then(|plan| plan.credential)
             .map_or_else(|| self.provider.name(), |credential| credential.account())
     }
 
     /// Returns the environment variable a credential falls back to, when it has one.
-    ///
-    /// `None` for an authorization: a token set is completed in a browser rather than read from the
-    /// environment.
     #[must_use]
-    pub fn credential_env(&self) -> Option<&'static str> {
-        self.plan
-            .credential
-            .map_or_else(|| Some(self.provider.env_var()), PlanCredential::env)
+    pub fn credential_env(&self) -> Option<Cow<'static, str>> {
+        match &self.provider {
+            ProviderId::Builtin(provider) => self
+                .builtin_plan
+                .and_then(|plan| plan.credential)
+                .map_or_else(
+                    || Some(Cow::Borrowed(provider.env_var())),
+                    |credential| credential.env().map(Cow::Borrowed),
+                ),
+            ProviderId::Custom(name) => Some(Cow::Owned(EnvBackend::variable(name))),
+        }
     }
 
     /// Returns `true` when this plan is reached with an authorization rather than a typed key.
     #[must_use]
     pub fn credential_is_oauth(&self) -> bool {
-        self.plan.credential.is_some_and(PlanCredential::is_oauth)
+        self.builtin_plan
+            .and_then(|plan| plan.credential)
+            .is_some_and(PlanCredential::is_oauth)
     }
 
-    /// Returns the selected model's documented maximum output tokens.
+    /// Returns `true` when this selection requires a credential before issuing requests.
     ///
-    /// The exact model's ceiling on this endpoint where its adapter has evidence for one, and
-    /// otherwise the provider's: the number an unset `max_tokens` asks for.
+    /// All built-in providers require a credential; generic `openai-chat-completions` custom
+    /// instances treat credentials as optional.
     #[must_use]
-    pub fn max_output_tokens(&self) -> u32 {
+    pub const fn requires_credential(&self) -> bool {
+        !self.provider.is_custom()
+    }
+
+    /// Returns the effective configured `max_tokens` for a request: per-instance override first,
+    /// then top-level configuration.
+    #[must_use]
+    pub fn configured_max_tokens(&self, top_level: Option<u32>) -> Option<u32> {
+        self.instance_max_tokens.or(top_level)
+    }
+
+    /// Returns the per-instance `context_budget` override, when set on `[providers.<name>]`.
+    #[must_use]
+    pub const fn instance_context_budget(&self) -> Option<u32> {
+        self.instance_context_budget
+    }
+
+    /// Returns whether streaming requests send `stream_options.include_usage`.
+    #[must_use]
+    pub const fn stream_usage(&self) -> bool {
+        self.stream_usage
+    }
+
+    /// Returns the validated custom HTTP headers configured for this instance.
+    #[must_use]
+    pub const fn headers(&self) -> &BTreeMap<String, String> {
+        &self.headers
+    }
+
+    /// Returns the selected model's documented maximum output tokens, or `None` for custom
+    /// instances that have no declared provider ceiling.
+    #[must_use]
+    pub fn max_output_tokens(&self) -> Option<u32> {
         match self.provider {
-            Provider::DeepSeek => self.deepseek_config().output_ceiling(&self.model),
-            Provider::Anthropic => nanus_adapter_anthropic::model_max_output_tokens(&self.model),
-            Provider::Zai => self
-                .compatible_config(Vendor::Zai)
-                .output_ceiling(&self.model),
-            Provider::OpenAi => self
-                .compatible_config(Vendor::OpenAi)
-                .output_ceiling(&self.model),
-            Provider::Inception => self
-                .compatible_config(Vendor::Inception)
-                .output_ceiling(&self.model),
+            ProviderId::Builtin(Provider::DeepSeek) => {
+                Some(self.deepseek_config().output_ceiling(&self.model))
+            }
+            ProviderId::Builtin(Provider::Anthropic) => Some(
+                nanus_adapter_anthropic::model_max_output_tokens(&self.model),
+            ),
+            ProviderId::Builtin(Provider::Zai) => Some(
+                self.compatible_config(Vendor::Zai)
+                    .output_ceiling(&self.model),
+            ),
+            ProviderId::Builtin(Provider::OpenAi) => Some(
+                self.compatible_config(Vendor::OpenAi)
+                    .output_ceiling(&self.model),
+            ),
+            ProviderId::Builtin(Provider::Inception) => Some(
+                self.compatible_config(Vendor::Inception)
+                    .output_ceiling(&self.model),
+            ),
+            ProviderId::Custom(_) => None,
         }
     }
 
     /// Returns the selected model's documented context window, when its adapter has one.
-    ///
-    /// `None` for a model, endpoint or wire with no evidence, which is the case an unset
-    /// `context_budget` keeps its conservative default for.
     #[must_use]
     pub fn context_window_tokens(&self) -> Option<u32> {
         self.capabilities().context_window_tokens
     }
 
     /// Returns the selected model's documented limits, as the adapter that talks to it records them.
-    ///
-    /// Asked of an adapter configuration built from this selection as the composition builds one,
-    /// without a key: the limits are the adapter's facts, so restating them here could only drift,
-    /// and knowing a model's window needs no credential.
     #[must_use]
     pub fn capabilities(&self) -> nanus_ports::ModelCapabilities {
         match self.provider {
-            Provider::DeepSeek => self.deepseek_config().capabilities(&self.model),
-            Provider::Anthropic => nanus_adapter_anthropic::AnthropicConfig::with_base_url(
-                &self.model,
-                "",
-                &self.endpoint,
-            )
-            .capabilities(&self.model),
-            Provider::Zai => self
+            ProviderId::Builtin(Provider::DeepSeek) => {
+                self.deepseek_config().capabilities(&self.model)
+            }
+            ProviderId::Builtin(Provider::Anthropic) => {
+                nanus_adapter_anthropic::AnthropicConfig::with_base_url(
+                    &self.model,
+                    "",
+                    &self.endpoint,
+                )
+                .capabilities(&self.model)
+            }
+            ProviderId::Builtin(Provider::Zai) => self
                 .compatible_config(Vendor::Zai)
                 .capabilities(&self.model),
-            Provider::OpenAi => self
+            ProviderId::Builtin(Provider::OpenAi) => self
                 .compatible_config(Vendor::OpenAi)
                 .capabilities(&self.model),
-            Provider::Inception => self
+            ProviderId::Builtin(Provider::Inception) => self
                 .compatible_config(Vendor::Inception)
                 .capabilities(&self.model),
+            ProviderId::Custom(_) => nanus_ports::ModelCapabilities::default(),
         }
     }
 
@@ -743,7 +1194,11 @@ mod tests {
         ];
         for (provider, plan, model, output, window) in cases {
             let selection = selected(provider, plan, model);
-            assert_eq!(selection.max_output_tokens(), output, "{provider} {model}");
+            assert_eq!(
+                selection.max_output_tokens(),
+                Some(output),
+                "{provider} {model}"
+            );
             assert_eq!(
                 selection.context_window_tokens(),
                 window,
@@ -756,7 +1211,7 @@ mod tests {
             ..config()
         })
         .unwrap_or_else(|error| panic!("a proxy resolves: {error}"));
-        assert_eq!(proxy.max_output_tokens(), DEEPSEEK_MAX_OUTPUT_TOKENS);
+        assert_eq!(proxy.max_output_tokens(), Some(DEEPSEEK_MAX_OUTPUT_TOKENS));
         assert_eq!(proxy.context_window_tokens(), None);
     }
 
@@ -801,8 +1256,8 @@ mod tests {
     #[test]
     fn an_empty_configuration_resolves_to_the_default_provider() {
         let selection = Selection::resolve(&config()).expect("the default resolves");
-        assert_eq!(selection.provider(), Provider::DeepSeek);
-        assert_eq!(selection.plan().name, DEFAULT_PLAN);
+        assert_eq!(*selection.provider(), Provider::DeepSeek);
+        assert_eq!(selection.plan_name(), DEFAULT_PLAN);
         assert_eq!(selection.model(), "deepseek-flash");
         assert_eq!(selection.endpoint(), "https://api.deepseek.com");
         // The retired ids do not sneak back in through a default.
@@ -820,10 +1275,13 @@ mod tests {
             ..config()
         };
         let selection = Selection::resolve(&openai).expect("openai resolves");
-        assert_eq!(selection.provider(), Provider::OpenAi);
+        assert_eq!(*selection.provider(), Provider::OpenAi);
         assert_eq!(selection.endpoint(), "https://api.openai.com/v1");
         assert_eq!(selection.model(), "gpt-6-astra");
-        assert_eq!(selection.credential_env(), Some("OPENAI_API_KEY"));
+        assert_eq!(
+            selection.credential_env().as_deref(),
+            Some("OPENAI_API_KEY")
+        );
 
         let anthropic = NanusConfig {
             provider: Some(String::from("anthropic")),
@@ -833,18 +1291,21 @@ mod tests {
         assert_eq!(selection.model(), "claude-sonnet-5-5");
         assert_eq!(selection.endpoint(), "https://api.anthropic.com/v1");
         // And a provider that does not use the effort knob says so.
-        assert!(!selection.provider().effort_applies());
+        assert!(!selection.effort_applies(None));
 
         let inception = NanusConfig {
             provider: Some(String::from("inception")),
             ..config()
         };
         let selection = Selection::resolve(&inception).expect("inception resolves");
-        assert_eq!(selection.provider(), Provider::Inception);
+        assert_eq!(*selection.provider(), Provider::Inception);
         assert_eq!(selection.endpoint(), "https://api.inceptionlabs.ai/v1");
         assert_eq!(selection.model(), "mercury-3");
         assert_eq!(selection.credential_account(), "inception");
-        assert_eq!(selection.credential_env(), Some("INCEPTION_API_KEY"));
+        assert_eq!(
+            selection.credential_env().as_deref(),
+            Some("INCEPTION_API_KEY")
+        );
         assert_eq!(selection.protocol(), Protocol::ChatCompletions);
         assert_eq!(selection.effort(None), nanus_ports::ReasoningEffort::Medium);
     }
@@ -963,7 +1424,7 @@ mod tests {
             ..config()
         };
         let selection = Selection::resolve(&config).expect("the subscription plan resolves");
-        assert_eq!(selection.plan().name, "subscription");
+        assert_eq!(selection.plan_name(), "subscription");
         assert_eq!(
             selection.endpoint(),
             "https://chatgpt.com/backend-api/codex"
@@ -992,7 +1453,7 @@ mod tests {
                     ..config()
                 })
                 .expect("every shipped plan resolves");
-                assert_eq!(selection.plan().name, plan.name);
+                assert_eq!(selection.plan_name(), plan.name);
                 assert_eq!(
                     selection.protocol(),
                     plan.protocol.unwrap_or(Protocol::ChatCompletions),
@@ -1083,11 +1544,11 @@ mod tests {
     fn a_default_selection_needs_no_configuration() {
         for provider in Provider::ALL {
             let selection = Selection::default_for(provider);
-            assert_eq!(selection.provider(), provider);
+            assert_eq!(*selection.provider(), provider);
             assert_eq!(selection.model(), provider.default_model());
             assert!(!selection.endpoint().is_empty());
             assert!(
-                selection.models().contains(&selection.model()),
+                selection.models().iter().any(|m| m == selection.model()),
                 "{provider}'s default model is one it offers"
             );
         }

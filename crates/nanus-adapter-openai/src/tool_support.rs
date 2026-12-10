@@ -21,6 +21,9 @@ pub fn support(
     if config.vendor() == Vendor::Inception {
         return crate::inception::tool_support(config, model, request_effort);
     }
+    if config.vendor() == Vendor::Compatible {
+        return ToolCallSupport::Unknown;
+    }
     if config.vendor() != Vendor::OpenAi
         || config.base_url().trim_end_matches('/') != OPENAI_BASE_URL
         || !matches!(

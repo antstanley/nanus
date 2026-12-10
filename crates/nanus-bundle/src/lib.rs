@@ -140,7 +140,11 @@ pub use checkpoint::{SessionContext, StoreCheckpoint};
 pub use compose::{DEFAULT_SYSTEM_PROMPT, Harness, ProviderSwitch, compose};
 pub use error::BundleError;
 #[cfg(feature = "stock-compose")]
-pub use provider::{Provider, Selection};
+pub use provider::{
+    DEFAULT_PLAN, MAX_CONFIGURED_MODELS, MAX_MODEL_ID_BYTES, PlanEntry, Provider, ProviderEntry,
+    ProviderId, Selection, custom_credential_env, valid_custom_provider_name, valid_model_id,
+    validate_custom_providers,
+};
 #[cfg(feature = "stock-compose")]
 pub use selection::LastSelection;
 

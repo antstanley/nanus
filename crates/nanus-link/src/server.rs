@@ -64,8 +64,8 @@ use tokio::time::sleep;
 use crate::error::{LinkError, LinkResult};
 use crate::protocol::{
     AgentInfo, ApprovalScope, ApprovalState, BacklogSegment, ContextEnvelope, EffortState, Frame,
-    GoalAction, GoalInfo, GoalState, ModelEfforts, ModelInputs, PlanInfo, ProviderInfo, Request,
-    SessionInfo, StreamMark, TurnEnd,
+    GoalAction, GoalInfo, GoalState, MAX_OFFERED_MODELS, ModelEfforts, ModelInputs, PlanInfo,
+    ProviderInfo, Request, SessionInfo, StreamMark, TurnEnd,
 };
 use crate::wire::read_request;
 
@@ -108,6 +108,9 @@ pub struct Agent {
     workspace: PathBuf,
     /// The model ids a client may switch between, replaced when the provider changes.
     models: RefCell<Vec<String>>,
+    /// How many leading entries in `models` are configured for the active provider and must never
+    /// be evicted when dynamically added free-form model ids hit [`MAX_OFFERED_MODELS`].
+    configured_models: Cell<usize>,
     tools: usize,
     /// How to change provider, when this agent was composed from a harness.
     ///
@@ -176,12 +179,14 @@ impl Agent {
         if !models.contains(&current) {
             models.insert(0, current);
         }
+        let configured_models = models.len();
         Self {
             runner: parts.runner,
             store: parts.store,
             clock: parts.clock,
             workspace: parts.workspace,
             models: RefCell::new(models),
+            configured_models: Cell::new(configured_models),
             tools: parts.tools,
             switch: parts.switch,
         }
@@ -223,7 +228,30 @@ impl Agent {
 
     /// Replaces the model list, after a provider change replaced every id in it.
     pub fn set_models(&self, models: Vec<String>) {
+        self.configured_models.set(models.len());
         *self.models.borrow_mut() = models;
+    }
+
+    /// Returns whether the active provider accepts free-form `/model <id>` values.
+    #[must_use]
+    pub fn allows_custom_models(&self) -> bool {
+        self.switch
+            .as_ref()
+            .is_some_and(|switch| switch.allows_custom_models())
+    }
+
+    /// Remembers a validated free-form model id in the offered list without evicting configured
+    /// models and while keeping the list bounded by [`MAX_OFFERED_MODELS`].
+    fn remember_model(&self, model: &str) {
+        let mut models = self.models.borrow_mut();
+        if models.iter().any(|existing| existing == model) {
+            return;
+        }
+        let configured = self.configured_models.get();
+        while models.len() >= MAX_OFFERED_MODELS && configured < models.len() {
+            models.remove(configured);
+        }
+        models.push(model.to_owned());
     }
 
     /// Returns the reasoning effort the agent's next request will carry.
@@ -253,7 +281,8 @@ impl Agent {
                 .switch
                 .as_ref()
                 .map_or_else(String::new, |switch| switch.plan()),
-            providers: provider_catalogue(),
+            providers: provider_catalogue(self.switch.as_deref()),
+            allow_custom_models: self.allows_custom_models(),
             tools: self.tools,
             version: crate::protocol::PROTOCOL_VERSION,
         }
@@ -1387,14 +1416,10 @@ impl Registry {
     /// Sent for the same reason the model is: the provider is the agent's, and the model list, the
     /// models' effort steps and their image input change with it, so a client that kept the old
     /// ones would offer models and steps the agent no longer has.
-    async fn broadcast_provider(
-        &self,
-        provider: String,
-        plan: String,
-        models: Vec<String>,
-        model_efforts: Vec<ModelEfforts>,
-        model_inputs: Vec<ModelInputs>,
-    ) {
+    async fn broadcast_provider(&self, provider: String, plan: String, models: Vec<String>) {
+        let model_efforts = self.agent.model_efforts();
+        let model_inputs = self.agent.model_inputs();
+        let allow_custom_models = self.agent.allows_custom_models();
         let held: Vec<Rc<Held>> = self.held.borrow().values().map(Rc::clone).collect();
         for entry in held {
             broadcast_agent(
@@ -1405,6 +1430,7 @@ impl Registry {
                     models: models.clone(),
                     model_efforts: model_efforts.clone(),
                     model_inputs: model_inputs.clone(),
+                    allow_custom_models,
                 },
             )
             .await;
@@ -1556,7 +1582,26 @@ const fn domain_effort(state: EffortState) -> nanus_ports::ReasoningEffort {
 /// Read from the composition's provider table so the interface offers exactly what the agent would
 /// accept: a provider named in the modal is one a switch can resolve, and a plan marked refused is
 /// one this build would not honour.
-fn provider_catalogue() -> Vec<ProviderInfo> {
+fn provider_catalogue(switch: Option<&ProviderSwitch>) -> Vec<ProviderInfo> {
+    if let Some(switch) = switch {
+        return switch
+            .catalogue()
+            .into_iter()
+            .map(|entry| ProviderInfo {
+                name: entry.name,
+                credential_env: entry.credential_env,
+                plans: entry
+                    .plans
+                    .into_iter()
+                    .map(|plan| PlanInfo {
+                        name: plan.name,
+                        model: plan.model,
+                        refused: plan.refused,
+                    })
+                    .collect(),
+            })
+            .collect();
+    }
     Provider::ALL
         .iter()
         .map(|provider| ProviderInfo {
@@ -2684,19 +2729,39 @@ async fn refuse_unattached(frames: &mpsc::Sender<Frame>) {
 /// command names the commands that do.
 async fn set_model(registry: &Rc<Registry>, frames: &mpsc::Sender<Frame>, model: String) {
     if !registry.agent.models().contains(&model) {
-        let message = format!(
-            "no such model: {model} — this agent offers {}",
-            registry.agent.models().join(", ")
-        );
-        send(
-            frames,
-            Frame::Refused {
-                message,
-                code: None,
-            },
-        )
-        .await;
-        return;
+        if registry.agent.allows_custom_models() {
+            if !nanus_bundle::valid_model_id(&model) {
+                let message = format!(
+                    "invalid model id: {model:?} — model ids must be non-empty, trimmed, at most \
+                     {} bytes, and contain no control characters",
+                    nanus_bundle::MAX_MODEL_ID_BYTES
+                );
+                send(
+                    frames,
+                    Frame::Refused {
+                        message,
+                        code: None,
+                    },
+                )
+                .await;
+                return;
+            }
+            registry.agent.remember_model(&model);
+        } else {
+            let message = format!(
+                "no such model: {model} — this agent offers {}",
+                registry.agent.models().join(", ")
+            );
+            send(
+                frames,
+                Frame::Refused {
+                    message,
+                    code: None,
+                },
+            )
+            .await;
+            return;
+        }
     }
     // The model belongs to the agent rather than to the session, exactly as the approval state
     // does: one runner serves every session the agent holds. Every viewer is told, not only the
@@ -2955,6 +3020,45 @@ fn transition(outcome: Result<Goal, nanus_domain::DomainError>) -> Result<Option
     outcome.map(Some).map_err(|error| error.to_string())
 }
 
+/// Ensures a required credential is present before switching providers, or sends the refusal /
+/// prompt frame and returns `false`.
+async fn ensure_provider_credential(
+    switch: &Rc<ProviderSwitch>,
+    frames: &mpsc::Sender<Frame>,
+    provider: &str,
+    plan: Option<&str>,
+) -> bool {
+    if !switch.requires_credential(provider, plan) || switch.has_credential(provider, plan).await {
+        return true;
+    }
+    if let Some(builtin) = Provider::parse(provider)
+        && builtin.credential_is_oauth(plan)
+    {
+        if let Err(message) = authorize(switch, frames, builtin, plan).await {
+            send(
+                frames,
+                Frame::Refused {
+                    message,
+                    code: None,
+                },
+            )
+            .await;
+            return false;
+        }
+        return true;
+    }
+    send(
+        frames,
+        Frame::NoCredential {
+            provider: provider.to_owned(),
+            plan: plan.map(str::to_owned),
+            env: switch.credential_env(provider, plan).unwrap_or_default(),
+        },
+    )
+    .await;
+    false
+}
+
 /// Rebuilds the agent's model adapter for another provider, or says why it could not.
 ///
 /// Three refusals, each named: a provider this build does not offer, an agent with no composition
@@ -2962,80 +3066,64 @@ fn transition(outcome: Result<Goal, nanus_domain::DomainError>) -> Result<Option
 /// than a [`Frame::Refused`] because it is the one refusal a reader can act on, and the interface
 /// turns it into the question of whether to store a key; a missing *authorization* starts the flow
 /// instead, since there is nothing for the reader to type until the service hands back a token.
+/// Custom `openai-chat-completions` instances treat credentials as optional and switch directly.
 async fn set_provider(
     registry: &Rc<Registry>,
     frames: &mpsc::Sender<Frame>,
     provider: &str,
     plan: Option<&str>,
 ) {
-    let Some(name) = Provider::parse(provider) else {
+    let Some(switch) = registry.agent.switch() else {
+        let message = if Provider::parse(provider).is_none() {
+            format!(
+                "unknown provider: {provider} — this build offers {}",
+                Provider::names().join(", ")
+            )
+        } else {
+            String::from("this agent cannot change provider")
+        };
+        send(
+            frames,
+            Frame::Refused {
+                message,
+                code: None,
+            },
+        )
+        .await;
+        return;
+    };
+    if !switch.has_provider(provider) {
+        let offered: Vec<String> = switch
+            .catalogue()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
         send(
             frames,
             Frame::Refused {
                 message: format!(
                     "unknown provider: {provider} — this build offers {}",
-                    Provider::names().join(", ")
+                    offered.join(", ")
                 ),
                 code: None,
             },
         )
         .await;
         return;
-    };
-    let Some(switch) = registry.agent.switch() else {
-        send(
-            frames,
-            Frame::Refused {
-                message: String::from("this agent cannot change provider"),
-                code: None,
-            },
-        )
-        .await;
-        return;
-    };
-    if !switch.has_credential(name, plan).await {
-        // A plan reached with an authorization is not asked for a key: the flow is started here, the
-        // user authorizes elsewhere, and the token set is filed before the switch is retried. A plan
-        // reached with a key gets the question the interface turns into a masked field.
-        if name.credential_is_oauth(plan) {
-            if let Err(message) = authorize(&switch, frames, name, plan).await {
-                send(
-                    frames,
-                    Frame::Refused {
-                        message,
-                        code: None,
-                    },
-                )
-                .await;
-                return;
-            }
-        } else {
-            send(
-                frames,
-                Frame::NoCredential {
-                    provider: name.name().to_owned(),
-                    plan: plan.map(str::to_owned),
-                    env: name.credential_env(plan).unwrap_or_default().to_owned(),
-                },
-            )
-            .await;
-            return;
-        }
     }
-    match switch.switch(name, plan).await {
+    if !ensure_provider_credential(&switch, frames, provider, plan).await {
+        return;
+    }
+    match switch.switch(provider, plan).await {
         Ok(models) => {
             registry.agent.set_models(models.clone());
             let provider = switch.provider();
             let plan = switch.plan();
-            let model_efforts = registry.agent.model_efforts();
-            let model_inputs = registry.agent.model_inputs();
             // The lists first, then the two facts that changed with them. A provider change replaces
             // the model and the effort in force, so the frames that say so follow — otherwise a
             // client would keep the old provider's model, and look the new models' steps up under
             // the old id and find none.
-            registry
-                .broadcast_provider(provider, plan, models, model_efforts, model_inputs)
-                .await;
+            registry.broadcast_provider(provider, plan, models).await;
             registry.broadcast_model(&switch.model()).await;
             if let Some(effort) = registry.agent.effort() {
                 registry.broadcast_effort(effort).await;
@@ -3067,7 +3155,23 @@ async fn set_credential(
     plan: Option<&str>,
     key: &str,
 ) {
-    let Some(name) = Provider::parse(provider) else {
+    let Some(switch) = registry.agent.switch() else {
+        let message = if Provider::parse(provider).is_none() {
+            format!("unknown provider: {provider}")
+        } else {
+            String::from("this agent cannot store a credential")
+        };
+        send(
+            frames,
+            Frame::Refused {
+                message,
+                code: None,
+            },
+        )
+        .await;
+        return;
+    };
+    if !switch.has_provider(provider) {
         send(
             frames,
             Frame::Refused {
@@ -3077,19 +3181,8 @@ async fn set_credential(
         )
         .await;
         return;
-    };
-    let Some(switch) = registry.agent.switch() else {
-        send(
-            frames,
-            Frame::Refused {
-                message: String::from("this agent cannot store a credential"),
-                code: None,
-            },
-        )
-        .await;
-        return;
-    };
-    if let Err(error) = switch.set_credential(name, plan, key).await {
+    }
+    if let Err(error) = switch.set_credential(provider, plan, key).await {
         send(
             frames,
             Frame::Refused {
@@ -3561,7 +3654,7 @@ mod tests {
     /// with its plans, and a plan it refuses carrying its reason.
     #[test]
     fn the_provider_catalogue_lists_every_provider_and_plan() {
-        let catalogue = provider_catalogue();
+        let catalogue = provider_catalogue(None);
         let names: Vec<&str> = catalogue
             .iter()
             .map(|provider| provider.name.as_str())

@@ -42,6 +42,8 @@
 #![allow(unreachable_pub)]
 
 mod bearer;
+#[cfg(test)]
+mod compatible_tests;
 mod config;
 mod error;
 mod function_policy;
@@ -70,10 +72,12 @@ mod zai;
 mod zai_tests;
 
 pub use config::{
-    CachePath, INCEPTION_API_KEY_ENV, INCEPTION_BASE_URL, OPENAI_API_KEY_ENV, OPENAI_BASE_URL,
-    OPENAI_SUBSCRIPTION_BASE_URL, OpenAiConfig, Protocol, ProtocolPreference, SystemCarrier,
-    TailCarrier, Vendor, ZAI_API_KEY_ENV, ZAI_BASE_URL, ZAI_CODING_BASE_URL, effort_spelling,
-    openai_effort_levels, zai_effort_levels,
+    COMPATIBLE_API_KEY_ENV, CachePath, INCEPTION_API_KEY_ENV, INCEPTION_BASE_URL,
+    MAX_EXTRA_HEADERS, MAX_HEADER_NAME_BYTES, MAX_HEADER_VALUE_BYTES, OPENAI_API_KEY_ENV,
+    OPENAI_BASE_URL, OPENAI_SUBSCRIPTION_BASE_URL, OpenAiConfig, Protocol, ProtocolPreference,
+    SystemCarrier, TailCarrier, Vendor, ZAI_API_KEY_ENV, ZAI_BASE_URL, ZAI_CODING_BASE_URL,
+    effort_spelling, is_forbidden_extra_header, openai_effort_levels, valid_base_url,
+    validate_extra_headers, zai_effort_levels,
 };
 
 /// Which request a body is decorated for: the head breakpoint marks a managed request only.
@@ -225,6 +229,19 @@ impl OpenAiLlm {
     /// Returns [`OpenAiError::Client`] when the underlying HTTP client cannot be
     /// constructed, or `UnsupportedProtocol` when an exact policy conflicts with its endpoint.
     pub fn new(config: OpenAiConfig) -> Result<Self, OpenAiError> {
+        if !valid_base_url(config.base_url()) {
+            return Err(OpenAiError::invalid_config(
+                "base_url",
+                "must be an absolute http:// or https:// URL with a non-empty host",
+            ));
+        }
+        if !config.extra_headers().is_empty() && config.vendor() != Vendor::Compatible {
+            return Err(OpenAiError::invalid_config(
+                "headers",
+                "custom HTTP headers are supported only for openai-chat-completions",
+            ));
+        }
+        validate_extra_headers(config.extra_headers())?;
         config
             .resolve_protocol(config.model())
             .map_err(|_| OpenAiError::UnsupportedProtocol)?;
@@ -503,7 +520,8 @@ impl OpenAiLlm {
             account_id: self.config.account_id().map(str::to_owned),
             source: self.bearer.clone(),
             host: self.config.base_url().to_owned(),
-            vendor: self.config.vendor(),
+            provider: std::borrow::Cow::Owned(self.config.provider_label().to_owned()),
+            extra_headers: self.config.extra_headers().to_vec(),
             limits: self.config.response_limits(),
             session,
         }
@@ -523,7 +541,8 @@ struct Transport {
     /// Asked for the bearer when the request is sent; the two fields above are used without one.
     source: Option<std::rc::Rc<dyn BearerSource>>,
     host: String,
-    vendor: Vendor,
+    provider: std::borrow::Cow<'static, str>,
+    extra_headers: Vec<(String, String)>,
     limits: Option<nanus_ports::ResponseLimits>,
     /// The `session-id` header, on a path whose cache routing follows it; see
     /// [`CachePath::session_header`]. Settled with the body, so a prepared call cannot drift.
@@ -542,7 +561,8 @@ fn send(transport: Transport, body: String, decoder: Decoder) -> LlmStream {
         account_id,
         source,
         host,
-        vendor,
+        provider,
+        extra_headers,
         limits,
         session,
     } = transport;
@@ -562,9 +582,14 @@ fn send(transport: Transport, body: String, decoder: Decoder) -> LlmStream {
         let mut sent = client
             .post(&endpoint)
             .header("accept", "text/event-stream")
-            .header("content-type", "application/json")
-            .bearer_auth(&token)
-            .body(body);
+            .header("content-type", "application/json");
+        if !token.trim().is_empty() {
+            sent = sent.bearer_auth(&token);
+        }
+        for (name, value) in &extra_headers {
+            sent = sent.header(name.as_str(), value.as_str());
+        }
+        sent = sent.body(body);
         if let Some(account) = account {
             sent = sent.header("chatgpt-account-id", account);
         }
@@ -589,8 +614,9 @@ fn send(transport: Transport, body: String, decoder: Decoder) -> LlmStream {
                 // A provider's failure is passed on in its own words, and a gateway that
                 // echoes the request puts the bearer in them. It is taken out here, before
                 // the sentence reaches a terminal or the session log.
-                let body = response::decode(response, host.clone(), vendor, decoder, limits)
-                    .map(move |event| nanus_ports::redact_failure(event, &secret));
+                let body =
+                    response::decode(response, host.clone(), provider.clone(), decoder, limits)
+                        .map(move |event| nanus_ports::redact_failure(event, &secret));
                 let announced: EventStream = Box::pin(head.chain(body));
                 announced
             }
@@ -605,11 +631,22 @@ impl LlmPort for OpenAiLlm {
     }
 
     fn reasoning_effort(&self, _model: &str) -> Option<ReasoningEffort> {
-        // Record the captured default. Admission separately checks the request model and endpoint.
-        Some(self.config.reasoning_effort())
+        if self.config.vendor() == Vendor::Compatible {
+            self.config.configured_reasoning_effort()
+        } else {
+            // Record the captured default. Admission separately checks the request model and endpoint.
+            Some(self.config.reasoning_effort())
+        }
     }
 
     fn effort_levels(&self, model: &str) -> &'static [ReasoningEffort] {
+        if self.config.vendor() == Vendor::Compatible {
+            return if self.config.configured_reasoning_effort().is_some() {
+                config::COMPATIBLE_CONFIGURED_EFFORTS
+            } else {
+                &[]
+            };
+        }
         zai::efforts(&self.config, model)
             .unwrap_or_else(|| self.config.vendor().effort_levels(model))
     }

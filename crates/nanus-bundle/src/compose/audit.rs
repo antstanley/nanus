@@ -29,12 +29,15 @@ use nanus_domain::context::managed::SelectionIdentity;
 use nanus_domain::{ApprovalPolicy, Origin, SandboxMode, Session};
 use nanus_ports::{ClockHandle, LlmHandle, LlmPort, SandboxPolicy, Secret};
 
-use super::{build_anthropic, build_compatible, build_deepseek, build_runner, build_tools};
+use super::{
+    build_anthropic, build_compatible, build_custom_compatible, build_deepseek, build_runner,
+    build_tools,
+};
 use crate::ToolRegistryHandle;
 use crate::agent_loop::AgentRunner;
 use crate::cache_audit::AuditRoutes;
 use crate::error::BundleError;
-use crate::provider::{Provider, Selection};
+use crate::provider::{DEFAULT_PLAN, Provider, ProviderId, Selection};
 
 /// The key every audit adapter is built with. A body never carries a credential, and nothing
 /// built with this one is sent.
@@ -93,23 +96,37 @@ pub fn audit_routes(
 impl StockAuditRoutes {
     /// The configurations a route on `provider` for `model` may have been composed under: each
     /// of its plans at its own endpoint, and the configured endpoint when it is this provider's.
-    fn route_configs(&self, provider: Provider, model: &str) -> Vec<NanusConfig> {
+    fn route_configs(&self, provider: &ProviderId, model: &str) -> Vec<NanusConfig> {
         let configured = Selection::resolve(&self.config).ok();
         let mut configs = Vec::new();
         if let Some(configured) = configured.filter(|selection| selection.provider() == provider) {
             let mut config = self.config.clone();
-            config.plan = Some(configured.plan().name.to_owned());
+            config.plan = Some(configured.plan_name().to_owned());
             config.model = Some(model.to_owned());
             configs.push(config);
         }
-        for plan in provider.plans() {
-            let mut config = self.config.clone();
-            config.provider = Some(provider.name().to_owned());
-            config.plan = Some(plan.name.to_owned());
-            config.base_url = None;
-            config.model = Some(model.to_owned());
-            if !configs.contains(&config) {
-                configs.push(config);
+        match provider {
+            ProviderId::Builtin(builtin) => {
+                for plan in builtin.plans() {
+                    let mut config = self.config.clone();
+                    config.provider = Some(builtin.name().to_owned());
+                    config.plan = Some(plan.name.to_owned());
+                    config.base_url = None;
+                    config.model = Some(model.to_owned());
+                    if !configs.contains(&config) {
+                        configs.push(config);
+                    }
+                }
+            }
+            ProviderId::Custom(name) => {
+                let mut config = self.config.clone();
+                config.provider = Some(name.clone());
+                config.plan = Some(DEFAULT_PLAN.to_owned());
+                config.base_url = None;
+                config.model = Some(model.to_owned());
+                if !configs.contains(&config) {
+                    configs.push(config);
+                }
             }
         }
         configs
@@ -154,7 +171,7 @@ impl StockAuditRoutes {
     }
 
     /// Every runner for `provider` and `model`, the likeliest first.
-    fn runners(&self, provider: Provider, model: &str) -> Result<Vec<AgentRunner>, String> {
+    fn runners(&self, provider: &ProviderId, model: &str) -> Result<Vec<AgentRunner>, String> {
         let mut runners = Vec::new();
         let mut failure = None;
         for config in self.route_configs(provider, model) {
@@ -208,13 +225,17 @@ impl StockAuditRoutes {
 
 impl AuditRoutes for StockAuditRoutes {
     fn managed(&self, selection: &SelectionIdentity) -> Result<Vec<AgentRunner>, String> {
-        let provider = Provider::parse(&selection.provider).ok_or_else(|| {
-            format!(
+        let provider = if let Some(builtin) = Provider::parse(&selection.provider) {
+            ProviderId::Builtin(builtin)
+        } else if self.config.providers.contains_key(&selection.provider) {
+            ProviderId::Custom(selection.provider.clone())
+        } else {
+            return Err(format!(
                 "recorded on provider {:?}, which this build does not offer",
                 selection.provider
-            )
-        })?;
-        self.runners(provider, &selection.model)
+            ));
+        };
+        self.runners(&provider, &selection.model)
     }
 
     fn legacy(&self, model: Option<&str>) -> Result<Vec<AgentRunner>, String> {
@@ -222,18 +243,28 @@ impl AuditRoutes for StockAuditRoutes {
         let Some(model) = model else {
             return self.runners(configured.provider(), configured.model());
         };
-        let provider =
-            if configured.provider().models().contains(&model) || configured.model() == model {
-                configured.provider()
-            } else {
-                Provider::ALL
-                    .into_iter()
-                    .find(|provider| provider.models().contains(&model))
-                    .ok_or_else(|| {
-                        format!("no provider this build offers serves the model {model:?}")
-                    })?
-            };
-        self.runners(provider, model)
+        let provider = if configured.models().iter().any(|known| known == model)
+            || configured.model() == model
+        {
+            configured.provider().clone()
+        } else if let Some(builtin) = Provider::ALL
+            .into_iter()
+            .find(|provider| provider.models().contains(&model))
+        {
+            ProviderId::Builtin(builtin)
+        } else if let Some((name, _)) = self.config.providers.iter().find(|(_, instance)| {
+            instance.model.as_deref() == Some(model)
+                || instance.models.iter().any(|known| known == model)
+        }) {
+            ProviderId::Custom(name.clone())
+        } else if configured.allows_custom_models() {
+            configured.provider().clone()
+        } else {
+            return Err(format!(
+                "no provider this build offers serves the model {model:?}"
+            ));
+        };
+        self.runners(&provider, model)
     }
 }
 
@@ -244,16 +275,25 @@ impl AuditRoutes for StockAuditRoutes {
 fn keyless_llm(config: &NanusConfig, selection: &Selection) -> Result<LlmHandle, BundleError> {
     let key = Secret::new(PLACEHOLDER_KEY);
     let port: Box<dyn LlmPort> = match selection.provider() {
-        Provider::DeepSeek => Box::new(build_deepseek(config, selection, &key)?),
-        Provider::Zai => Box::new(build_compatible(Vendor::Zai, config, selection, &key)?),
-        Provider::OpenAi => Box::new(build_compatible(Vendor::OpenAi, config, selection, &key)?),
-        Provider::Inception => Box::new(build_compatible(
+        ProviderId::Builtin(Provider::DeepSeek) => {
+            Box::new(build_deepseek(config, selection, &key)?)
+        }
+        ProviderId::Builtin(Provider::Zai) => {
+            Box::new(build_compatible(Vendor::Zai, config, selection, &key)?)
+        }
+        ProviderId::Builtin(Provider::OpenAi) => {
+            Box::new(build_compatible(Vendor::OpenAi, config, selection, &key)?)
+        }
+        ProviderId::Builtin(Provider::Inception) => Box::new(build_compatible(
             Vendor::Inception,
             config,
             selection,
             &key,
         )?),
-        Provider::Anthropic => Box::new(build_anthropic(config, selection, &key)?),
+        ProviderId::Builtin(Provider::Anthropic) => {
+            Box::new(build_anthropic(config, selection, &key)?)
+        }
+        ProviderId::Custom(_) => Box::new(build_custom_compatible(config, selection, None)?),
     };
     Ok(Rc::new(port))
 }
@@ -394,8 +434,8 @@ mod tests {
         let secrets = nanus_adapter_secret::Secrets::new_in(home, "nanus")
             .unwrap()
             .handle();
-        let real =
-            super::super::build_llm(&config, &selection, &Secret::new("k"), &secrets).unwrap();
+        let real = super::super::build_llm(&config, &selection, Some(&Secret::new("k")), &secrets)
+            .unwrap();
         let read_call = nanus_ports::LlmEvent::ToolCallDelta {
             index: 0,
             id: Some(nanus_domain::ToolCallId::new("call_1")),

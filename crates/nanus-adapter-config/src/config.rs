@@ -18,6 +18,7 @@
 //! the file must be a name the composition can build, or the failure is a sentence
 //! naming the ones it can.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
@@ -185,6 +186,93 @@ impl core::fmt::Display for TuiTheme {
 
 /// The default tokens `read_video` may spend on analysis over one agent's life.
 pub const DEFAULT_VIDEO_ANALYSIS_BUDGET: u64 = 200_000;
+
+/// The protocol kind a named user-defined provider (`[providers.<name>]`) speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CustomProviderKind {
+    /// Generic `OpenAI`-compatible `/chat/completions` endpoint.
+    #[serde(rename = "openai-chat-completions")]
+    OpenAiChatCompletions,
+}
+
+impl CustomProviderKind {
+    /// Returns the configuration spelling of this generic provider type.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiChatCompletions => "openai-chat-completions",
+        }
+    }
+}
+
+impl core::fmt::Display for CustomProviderKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Default value for [`CustomProviderConfig::stream_usage`].
+const fn default_true() -> bool {
+    true
+}
+
+/// Predicate for skipping the default `stream_usage = true` during serialisation.
+// `serde`'s `skip_serializing_if` always passes `&T` even for `bool`.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// One user-defined provider instance under `[providers.<name>]`.
+///
+/// `Debug` is implemented by hand so `headers` prints header names only and never header values,
+/// keeping `NanusConfig`'s `Debug` rendering free of sensitive values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProviderConfig {
+    /// Generic provider type. Required; currently only `"openai-chat-completions"`.
+    #[serde(rename = "type")]
+    pub kind: CustomProviderKind,
+    /// Absolute `http://` or `https://` endpoint base URL (`/chat/completions` is appended).
+    pub base_url: String,
+    /// Default model id for this instance when top-level `model` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Model ids offered for `/model` and `Alt+P` switching on this instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Optional per-instance output token limit sent as `max_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Optional per-instance prompt budget in estimated tokens (legacy whole-turn fitting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_budget: Option<u32>,
+    /// Optional per-instance reasoning effort sent as `reasoning_effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Whether streaming requests include `stream_options: { "include_usage": true }`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub stream_usage: bool,
+    /// Static non-credential HTTP headers added to every request for this instance.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl core::fmt::Debug for CustomProviderConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let header_names: Vec<&str> = self.headers.keys().map(String::as_str).collect();
+        f.debug_struct("CustomProviderConfig")
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("models", &self.models)
+            .field("max_tokens", &self.max_tokens)
+            .field("context_budget", &self.context_budget)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("stream_usage", &self.stream_usage)
+            .field("headers", &header_names)
+            .finish()
+    }
+}
 
 /// The whole of nanus's durable configuration.
 ///
@@ -392,6 +480,9 @@ pub struct NanusConfig {
     /// default. Named for credentials rather than secrets because the configuration holds none:
     /// nothing in its rendering or its file is spelled "secret", which a test asserts.
     pub credential_service: Option<String>,
+    /// Named user-defined provider instances (`[providers.<name>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, CustomProviderConfig>,
 }
 
 impl Default for NanusConfig {
@@ -429,6 +520,7 @@ impl Default for NanusConfig {
             selection_file: None,
             home: None,
             credential_service: None,
+            providers: BTreeMap::new(),
         }
     }
 }

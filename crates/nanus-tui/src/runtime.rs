@@ -460,6 +460,11 @@ pub trait SessionSource {
         &[]
     }
 
+    /// Whether the active provider accepts free-form `/model <id>` values beyond [`Self::models`].
+    fn allow_custom_models(&self) -> bool {
+        false
+    }
+
     /// The effort steps each offered model takes, by model id, from the agent's handshake.
     ///
     /// Empty for a source with no agent, so the chooser offers the whole neutral scale no more
@@ -794,6 +799,8 @@ pub struct Remote {
     /// The model the agent reported, and the ones it offers to switch between.
     model: Option<String>,
     models: Vec<String>,
+    /// Whether the active provider accepts arbitrary validated model ids via `/model <id>`.
+    allow_custom_models: bool,
     /// The effort steps each offered model takes, by model id, from the handshake.
     model_efforts: Vec<(String, Vec<String>)>,
     /// The provider the agent reported, the plan in force, and the choices it offered.
@@ -867,6 +874,7 @@ impl Remote {
             approval,
             model: Some(agent.model.clone()),
             models: agent.models.clone(),
+            allow_custom_models: agent.allow_custom_models,
             model_efforts: agent
                 .model_efforts
                 .iter()
@@ -993,6 +1001,10 @@ impl SessionSource for Remote {
 
     fn models(&self) -> &[String] {
         &self.models
+    }
+
+    fn allow_custom_models(&self) -> bool {
+        self.allow_custom_models
     }
 
     fn model_efforts(&self) -> Vec<(String, Vec<String>)> {
@@ -1507,6 +1519,8 @@ fn view_of(source: &dyn SessionSource, preferences: &Preferences, no_color: bool
     view.label = source.label().map(str::to_owned);
     view.model = source.model().map(str::to_owned);
     view.models = source.models().to_vec();
+    view.configured_models = view.models.len();
+    view.allow_custom_models = source.allow_custom_models();
     view.model_efforts = source.model_efforts().into_iter().collect();
     view.refresh_effort_levels();
     view.provider = source.provider().map(str::to_owned);
@@ -2079,16 +2093,35 @@ fn flush_queue(source: &mut dyn SessionSource, view: &mut ViewState) {
     source.submit(prompt);
 }
 
+/// Maximum byte length of a free-form model id accepted by `/model <id>` on custom providers.
+const MAX_MODEL_ID_BYTES: usize = 256;
+
+/// Returns `true` when `model` is a trimmed, non-empty model id within [`MAX_MODEL_ID_BYTES`]
+/// containing no ASCII control characters — matching the link server's validation.
+fn valid_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= MAX_MODEL_ID_BYTES
+        && model.trim() == model
+        && !model.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
 /// Switches the model, or says why it could not.
 ///
 /// The list the switch is checked against came from the agent's handshake, which is what makes
 /// the refusal here a sentence rather than a round trip: the agent refuses an id it does not
-/// offer too, and this is the same decision made where the reader is looking.
+/// offer too, and this is the same decision made where the reader is looking. Custom
+/// `openai-chat-completions` instances allow any validated free-form model id.
 fn switch_model(requested: Option<String>, source: &mut dyn SessionSource, view: &mut ViewState) {
     let chosen = if let Some(named) = requested {
         if !view.models.contains(&named) {
-            view.status = format!("no such model: {named}");
-            return;
+            if !view.allow_custom_models {
+                view.status = format!("no such model: {named}");
+                return;
+            }
+            if !valid_model_id(&named) {
+                view.status = format!("invalid model id: {named:?}");
+                return;
+            }
         }
         named
     } else {
@@ -4187,7 +4220,15 @@ fn apply_from(frame: Frame, view: &mut ViewState, arrival: Arrival) {
             // and `read_image` is what refuses it for a model that cannot. The field is for a client
             // that warns before the paste; this one does not.
             model_inputs: _,
-        } => apply_provider_changed(&provider, &plan, &models, &model_efforts, view),
+            allow_custom_models,
+        } => apply_provider_changed(
+            &provider,
+            &plan,
+            &models,
+            &model_efforts,
+            allow_custom_models,
+            view,
+        ),
         Frame::NoCredential {
             provider,
             plan,
@@ -5191,6 +5232,19 @@ fn goal_notice(goal: Option<GoalInfo>) -> String {
 /// "none" — so the drawn step is cleared here. A model that does take effort is corrected by the
 /// `EffortChanged` the agent sends with the switch.
 fn apply_model_changed(model: String, view: &mut ViewState) {
+    if view.allow_custom_models && !view.models.contains(&model) {
+        let inherited_efforts = view.model_efforts.values().next().cloned();
+        let configured = view.configured_models.min(view.models.len());
+        while view.models.len() >= nanus_link::MAX_OFFERED_MODELS && configured < view.models.len()
+        {
+            let evicted = view.models.remove(configured);
+            view.model_efforts.remove(&evicted);
+        }
+        view.models.push(model.clone());
+        if let Some(efforts) = inherited_efforts {
+            view.model_efforts.entry(model.clone()).or_insert(efforts);
+        }
+    }
     view.model = Some(model);
     view.refresh_effort_levels();
     if view.effort_levels.is_empty() {
@@ -5209,11 +5263,14 @@ fn apply_provider_changed(
     plan: &str,
     models: &[String],
     model_efforts: &[nanus_link::protocol::ModelEfforts],
+    allow_custom_models: bool,
     view: &mut ViewState,
 ) {
     view.provider = Some(provider.to_owned());
     view.plan = Some(plan.to_owned());
     view.models = models.to_vec();
+    view.configured_models = models.len();
+    view.allow_custom_models = allow_custom_models;
     view.model_efforts = model_efforts
         .iter()
         .map(|entry| {
@@ -6151,6 +6208,104 @@ mod tests {
         assert!(view.status.contains("deepseek-chat"), "{}", view.status);
         assert!(source.requests.borrow().is_empty());
         assert_eq!(view.model, None, "a refused switch changes nothing");
+    }
+
+    #[test]
+    fn custom_provider_accepts_freeform_models_preserves_effort_and_bounds_model_list() {
+        let mut view = ViewState::new();
+        let mut source = Scripted::new(Vec::new());
+
+        apply(
+            Frame::ProviderChanged {
+                provider: String::from("openrouter"),
+                plan: String::from("api"),
+                models: vec![String::from("openai/gpt-4o"), String::from("qwen/qwen-2.5")],
+                model_efforts: vec![nanus_link::protocol::ModelEfforts {
+                    model: String::from("openai/gpt-4o"),
+                    efforts: vec![
+                        EffortState::Minimal,
+                        EffortState::Low,
+                        EffortState::Medium,
+                        EffortState::High,
+                    ],
+                }],
+                model_inputs: Vec::new(),
+                allow_custom_models: true,
+            },
+            &mut view,
+        );
+        apply(
+            Frame::ModelChanged {
+                model: String::from("openai/gpt-4o"),
+            },
+            &mut view,
+        );
+        apply(
+            Frame::EffortChanged {
+                state: EffortState::High,
+            },
+            &mut view,
+        );
+        assert!(view.allow_custom_models);
+        assert_eq!(view.configured_models, 2);
+        assert_eq!(view.effort.as_deref(), Some("high"));
+
+        // Invalid free-form ids are refused locally without sending Request::SetModel.
+        let oversized = "m".repeat(MAX_MODEL_ID_BYTES.saturating_add(1));
+        for bad in ["", "  ", " padded", "bad\nid", oversized.as_str()] {
+            switch_model(Some(bad.to_owned()), &mut source, &mut view);
+            assert!(view.status.contains("invalid model id"), "{}", view.status);
+        }
+        assert!(source.requests.borrow().is_empty());
+
+        // Valid free-form id sends Request::SetModel and updates view.
+        switch_model(
+            Some(String::from("anthropic/claude-sonnet-4")),
+            &mut source,
+            &mut view,
+        );
+        assert_eq!(view.model.as_deref(), Some("anthropic/claude-sonnet-4"));
+        assert_eq!(
+            source.requests.borrow().as_slice(),
+            &[Request::SetModel {
+                model: String::from("anthropic/claude-sonnet-4"),
+            }]
+        );
+
+        // Agent confirmation adds the free-form id, preserves configured effort steps, and keeps Alt+P working.
+        apply(
+            Frame::ModelChanged {
+                model: String::from("anthropic/claude-sonnet-4"),
+            },
+            &mut view,
+        );
+        assert_eq!(
+            view.effort_levels,
+            vec!["minimal", "low", "medium", "high"],
+            "free-form model inherits active instance's configured effort steps"
+        );
+        assert_eq!(view.effort.as_deref(), Some("high"));
+        assert!(view.models.iter().any(|m| m == "anthropic/claude-sonnet-4"));
+
+        // Alt+P cycles cleanly back to the first configured model.
+        switch_model(None, &mut source, &mut view);
+        assert_eq!(view.model.as_deref(), Some("openai/gpt-4o"));
+
+        // Pushing past MAX_OFFERED_MODELS preserves configured models and evicts oldest dynamic entry.
+        for i in 0..70usize {
+            apply(
+                Frame::ModelChanged {
+                    model: format!("dyn/model-{i}"),
+                },
+                &mut view,
+            );
+        }
+        assert_eq!(view.models.len(), nanus_link::MAX_OFFERED_MODELS);
+        assert_eq!(view.models[0], "openai/gpt-4o");
+        assert_eq!(view.models[1], "qwen/qwen-2.5");
+        assert!(view.models.iter().any(|m| m == "dyn/model-69"));
+        assert!(!view.models.iter().any(|m| m == "anthropic/claude-sonnet-4"));
+        assert!(!view.model_efforts.contains_key("anthropic/claude-sonnet-4"));
     }
 
     #[test]
@@ -7626,6 +7781,7 @@ mod tests {
                     model: String::from("glm-5.3-flashx"),
                     images: None,
                 }],
+                allow_custom_models: false,
             },
             &mut view,
         );
@@ -8891,6 +9047,7 @@ mod tests {
                 provider: String::new(),
                 plan: String::new(),
                 providers: Vec::new(),
+                allow_custom_models: false,
                 tools: 0,
                 version: nanus_link::protocol::PROTOCOL_VERSION,
             }),
@@ -11411,6 +11568,7 @@ mod tests {
             workspace: String::from("/w"),
             model: None,
             models: Vec::new(),
+            allow_custom_models: false,
             model_efforts: Vec::new(),
             provider: None,
             plan: None,

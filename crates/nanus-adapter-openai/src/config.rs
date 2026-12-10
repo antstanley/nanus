@@ -7,9 +7,31 @@
 //! reasoning knob is spelled — so that is what [`Vendor`] names, and the rest of the
 //! crate reads it rather than branching on a provider string.
 
+use std::collections::BTreeSet;
+
 use nanus_ports::ReasoningEffort;
 
 use crate::error::OpenAiError;
+
+/// Maximum custom HTTP headers allowed on a generic compatible provider configuration.
+pub const MAX_EXTRA_HEADERS: usize = 16;
+
+/// Maximum byte length of a custom HTTP header name.
+pub const MAX_HEADER_NAME_BYTES: usize = 128;
+
+/// Maximum byte length of a custom HTTP header value.
+pub const MAX_HEADER_VALUE_BYTES: usize = 1024;
+
+/// Default environment variable name for direct [`Vendor::Compatible`] library use.
+pub const COMPATIBLE_API_KEY_ENV: &str = "OPENAI_CHAT_COMPLETIONS_API_KEY";
+
+/// The neutral effort steps offered for [`Vendor::Compatible`] when an effort is configured.
+pub const COMPATIBLE_CONFIGURED_EFFORTS: &[ReasoningEffort] = &[
+    ReasoningEffort::Minimal,
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+];
 
 /// `OpenAI`'s API host, with the version prefix its documentation requires.
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -83,6 +105,8 @@ pub enum Vendor {
     Zai,
     /// Inception Labs' Mercury API.
     Inception,
+    /// Generic `OpenAI`-compatible `/chat/completions` endpoint.
+    Compatible,
 }
 
 impl Vendor {
@@ -97,6 +121,7 @@ impl Vendor {
             Self::OpenAi => "openai",
             Self::Zai => "zai",
             Self::Inception => "inception",
+            Self::Compatible => "openai-chat-completions",
         }
     }
 
@@ -107,6 +132,7 @@ impl Vendor {
             "openai" => Some(Self::OpenAi),
             "zai" | "z.ai" => Some(Self::Zai),
             "inception" => Some(Self::Inception),
+            "openai-chat-completions" => Some(Self::Compatible),
             _ => None,
         }
     }
@@ -118,6 +144,7 @@ impl Vendor {
             Self::OpenAi => OPENAI_API_KEY_ENV,
             Self::Zai => ZAI_API_KEY_ENV,
             Self::Inception => INCEPTION_API_KEY_ENV,
+            Self::Compatible => COMPATIBLE_API_KEY_ENV,
         }
     }
 
@@ -128,6 +155,7 @@ impl Vendor {
             Self::OpenAi => OPENAI_BASE_URL,
             Self::Zai => ZAI_BASE_URL,
             Self::Inception => INCEPTION_BASE_URL,
+            Self::Compatible => "",
         }
     }
 
@@ -140,6 +168,7 @@ impl Vendor {
             // The adapter's exact-evidence module owns the list, so the offered ids and the
             // ids its limits are recorded for cannot drift apart.
             Self::Inception => &crate::inception::MODELS,
+            Self::Compatible => &[],
         }
     }
 
@@ -147,14 +176,14 @@ impl Vendor {
     ///
     /// The vendors spell this differently and none accepts another's: `OpenAI`'s and Inception's
     /// reasoning models require `max_completion_tokens` and reject `max_tokens`, while z.ai's GLM
-    /// models use the original `max_tokens`. Sending the wrong one is a refused request rather
-    /// than a truncated answer, so the field is a vendor fact in the same sense the endpoint and
-    /// the credential are.
+    /// models and generic compatible endpoints use the original `max_tokens`. Sending the wrong
+    /// one is a refused request rather than a truncated answer, so the field is a vendor fact in
+    /// the same sense the endpoint and the credential are.
     #[must_use]
     pub const fn output_token_field(self) -> &'static str {
         match self {
             Self::OpenAi | Self::Inception => "max_completion_tokens",
-            Self::Zai => "max_tokens",
+            Self::Zai | Self::Compatible => "max_tokens",
         }
     }
 
@@ -175,6 +204,7 @@ impl Vendor {
             Self::OpenAi => openai_effort_levels(model),
             Self::Zai => zai_effort_levels(model),
             Self::Inception => crate::inception::effort_levels(model),
+            Self::Compatible => &[],
         }
     }
 
@@ -186,8 +216,8 @@ impl Vendor {
     /// maximum. For Inception it is the *smallest* offered model's ceiling, because an unknown id
     /// or a gateway could name any of the three and a request above the smallest is the one most
     /// likely to be refused; an exact model on the documented endpoint reports its own ceiling
-    /// from its capabilities. The number is a provider fact and therefore lives here rather than
-    /// in the ports crate, exactly as the output ceiling does for `DeepSeek`.
+    /// from its capabilities. For [`Vendor::Compatible`] there is no vendor-imposed ceiling
+    /// (`u32::MAX`), and unset budgets are omitted from the wire entirely.
     #[must_use]
     pub const fn max_output_tokens(self) -> u32 {
         match self {
@@ -196,6 +226,7 @@ impl Vendor {
             // The smallest offered Mercury model's documented ceiling. A proxy or an id this
             // table does not know is never asked for more than every offered model accepts.
             Self::Inception => 50_000,
+            Self::Compatible => u32::MAX,
         }
     }
 }
@@ -329,12 +360,16 @@ pub struct CachePath {
 #[derive(Clone)]
 pub struct OpenAiConfig {
     vendor: Vendor,
+    /// Optional provider instance label used in HTTP status errors (falls back to `vendor.as_str()`).
+    provider_label: Option<String>,
     model: String,
     api_key: String,
     base_url: String,
-    /// The output budget a request that names none asks for; `None` is the model's ceiling.
+    /// The output budget a request that names none asks for; `None` is the model's ceiling
+    /// (or omitted on the wire for [`Vendor::Compatible`]).
     max_tokens: Option<u32>,
-    reasoning_effort: ReasoningEffort,
+    /// Configured reasoning effort; `None` omits `reasoning_effort` for [`Vendor::Compatible`].
+    reasoning_effort: Option<ReasoningEffort>,
     temperature: Option<f32>,
     response_limits: Option<nanus_ports::ResponseLimits>,
     /// How long a connection and a silence may last; see [`nanus_ports::HttpTimeouts`].
@@ -344,6 +379,10 @@ pub struct OpenAiConfig {
     instruction_revisions: bool,
     protocol: Protocol,
     protocol_preference: ProtocolPreference,
+    /// Whether chat-completions requests send `stream_options: { "include_usage": true }`.
+    stream_usage: bool,
+    /// Validated static non-credential HTTP headers for [`Vendor::Compatible`].
+    extra_headers: Vec<(String, String)>,
     /// The `ChatGPT` account a subscription request names in its own header.
     ///
     /// `None` for the API, which names the account by its key alone. The id is not a secret: it is
@@ -353,8 +392,14 @@ pub struct OpenAiConfig {
 
 impl core::fmt::Debug for OpenAiConfig {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let header_names: Vec<&str> = self
+            .extra_headers
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         f.debug_struct("OpenAiConfig")
             .field("vendor", &self.vendor)
+            .field("provider_label", &self.provider_label)
             .field("model", &self.model)
             .field("api_key", &"<redacted>")
             .field("base_url", &self.base_url)
@@ -368,6 +413,8 @@ impl core::fmt::Debug for OpenAiConfig {
             .field("instruction_revisions", &self.instruction_revisions)
             .field("protocol", &self.protocol)
             .field("protocol_preference", &self.protocol_preference)
+            .field("stream_usage", &self.stream_usage)
+            .field("extra_headers", &header_names)
             .field("account_id", &self.account_id)
             .finish()
     }
@@ -438,14 +485,15 @@ impl OpenAiConfig {
     pub fn new(vendor: Vendor, model: impl Into<String>, api_key: impl Into<String>) -> Self {
         let mut config = Self {
             vendor,
+            provider_label: None,
             model: model.into(),
             api_key: api_key.into(),
             base_url: vendor.default_base_url().to_owned(),
             // Inception's ceiling is a fact about the model, and an unset budget is resolved per
-            // request so a switch follows it. A gateway or unknown id still falls back to the
-            // vendor's conservative ceiling in `output_ceiling`.
-            max_tokens: (vendor != Vendor::Inception).then_some(vendor.max_output_tokens()),
-            reasoning_effort: ReasoningEffort::Medium,
+            // request so a switch follows it. Compatible endpoints omit `max_tokens` when unset.
+            max_tokens: (!matches!(vendor, Vendor::Inception | Vendor::Compatible))
+                .then_some(vendor.max_output_tokens()),
+            reasoning_effort: (vendor != Vendor::Compatible).then_some(ReasoningEffort::Medium),
             temperature: None,
             response_limits: None,
             timeouts: nanus_ports::HttpTimeouts::default(),
@@ -454,10 +502,68 @@ impl OpenAiConfig {
             instruction_revisions: false,
             protocol: Protocol::ChatCompletions,
             protocol_preference: ProtocolPreference::Automatic,
+            stream_usage: true,
+            extra_headers: Vec::new(),
             account_id: None,
         };
-        config.reasoning_effort = crate::zai::default_effort(&config);
+        if vendor != Vendor::Compatible {
+            config.reasoning_effort = Some(crate::zai::default_effort(&config));
+        }
         config
+    }
+
+    /// Sets the provider instance label used in HTTP status error messages.
+    pub fn set_provider_label(&mut self, label: impl Into<String>) {
+        self.provider_label = Some(label.into());
+    }
+
+    /// Returns the provider label used in HTTP status error messages.
+    #[must_use]
+    pub fn provider_label(&self) -> &str {
+        self.provider_label
+            .as_deref()
+            .unwrap_or_else(|| self.vendor.as_str())
+    }
+
+    /// Controls whether streaming chat-completions requests send `stream_options.include_usage`.
+    pub const fn set_stream_usage(&mut self, enabled: bool) {
+        self.stream_usage = enabled;
+    }
+
+    /// Returns whether streaming chat-completions requests send `stream_options.include_usage`.
+    #[must_use]
+    pub const fn stream_usage(&self) -> bool {
+        self.stream_usage
+    }
+
+    /// Installs validated static non-credential HTTP headers for [`Vendor::Compatible`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenAiError::InvalidConfig`] when the vendor is not [`Vendor::Compatible`] (for
+    /// non-empty headers), when the count or byte bounds are exceeded, when a name or value is
+    /// not valid HTTP header syntax, when duplicate names collide case-insensitively, or when a
+    /// forbidden authentication or transport-owned header is named.
+    pub fn set_extra_headers(
+        &mut self,
+        headers: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<(), OpenAiError> {
+        let collected: Vec<(String, String)> = headers.into_iter().collect();
+        if !collected.is_empty() && self.vendor != Vendor::Compatible {
+            return Err(OpenAiError::invalid_config(
+                "headers",
+                "custom HTTP headers are supported only for openai-chat-completions",
+            ));
+        }
+        validate_extra_headers(&collected)?;
+        self.extra_headers = collected;
+        Ok(())
+    }
+
+    /// Returns the validated custom HTTP headers attached to each request.
+    #[must_use]
+    pub fn extra_headers(&self) -> &[(String, String)] {
+        &self.extra_headers
     }
 
     /// Returns the request shape this configuration speaks.
@@ -515,7 +621,11 @@ impl OpenAiConfig {
     pub fn resolve_protocol(&self, model: &str) -> nanus_ports::LlmResult<Protocol> {
         self.check_protocol_preference(self.protocol_preference)?;
         let protocol = self.protocol_for(model);
-        if protocol == Protocol::Responses && matches!(self.vendor, Vendor::Zai | Vendor::Inception)
+        if protocol == Protocol::Responses
+            && matches!(
+                self.vendor,
+                Vendor::Zai | Vendor::Inception | Vendor::Compatible
+            )
         {
             return Err(nanus_ports::LlmError::Unsupported {
                 feature: format!("{} has no Responses API", self.vendor),
@@ -529,10 +639,13 @@ impl OpenAiConfig {
         preference: ProtocolPreference,
     ) -> nanus_ports::LlmResult<()> {
         let refused = match preference {
-            // Neither z.ai nor Inception serves the Responses API, so an exact request for it is
-            // refused rather than sent to an endpoint that would reject the body.
+            // z.ai, Inception, and generic compatible endpoints serve chat completions only, so an
+            // exact Responses request is refused rather than sent to an endpoint that rejects it.
             ProtocolPreference::Exact(Protocol::Responses)
-                if matches!(self.vendor, Vendor::Zai | Vendor::Inception) =>
+                if matches!(
+                    self.vendor,
+                    Vendor::Zai | Vendor::Inception | Vendor::Compatible
+                ) =>
             {
                 true
             }
@@ -603,22 +716,26 @@ impl OpenAiConfig {
                 cache_key: api,
                 session_header: false,
             },
-            (Vendor::Zai | Vendor::Inception, Protocol::Responses) => CachePath {
-                system_carrier: SystemCarrier::Instructions,
-                tail_carrier: TailCarrier::TrailingDeveloper,
-                system_breakpoint: false,
-                head_breakpoint: false,
-                cache_key: false,
-                session_header: false,
-            },
-            (Vendor::Zai | Vendor::Inception, Protocol::ChatCompletions) => CachePath {
-                system_carrier: SystemCarrier::System,
-                tail_carrier: TailCarrier::Appended,
-                system_breakpoint: false,
-                head_breakpoint: false,
-                cache_key: false,
-                session_header: false,
-            },
+            (Vendor::Zai | Vendor::Inception | Vendor::Compatible, Protocol::Responses) => {
+                CachePath {
+                    system_carrier: SystemCarrier::Instructions,
+                    tail_carrier: TailCarrier::TrailingDeveloper,
+                    system_breakpoint: false,
+                    head_breakpoint: false,
+                    cache_key: false,
+                    session_header: false,
+                }
+            }
+            (Vendor::Zai | Vendor::Inception | Vendor::Compatible, Protocol::ChatCompletions) => {
+                CachePath {
+                    system_carrier: SystemCarrier::System,
+                    tail_carrier: TailCarrier::Appended,
+                    system_breakpoint: false,
+                    head_breakpoint: false,
+                    cache_key: false,
+                    session_header: false,
+                }
+            }
         }
     }
 
@@ -661,7 +778,9 @@ impl OpenAiConfig {
     ) -> Self {
         let mut config = Self::new(vendor, model, api_key);
         config.base_url = base_url.into();
-        config.reasoning_effort = crate::zai::default_effort(&config);
+        if vendor != Vendor::Compatible {
+            config.reasoning_effort = Some(crate::zai::default_effort(&config));
+        }
         config
     }
 
@@ -688,12 +807,22 @@ impl OpenAiConfig {
         if config.model.trim().is_empty() {
             return Err(OpenAiError::invalid_config("model", "must not be empty"));
         }
-        if config.base_url.trim().is_empty() {
-            return Err(OpenAiError::invalid_config("base_url", "must not be empty"));
+        if !valid_base_url(&config.base_url) {
+            return Err(OpenAiError::invalid_config(
+                "base_url",
+                "must be an absolute http:// or https:// URL with a non-empty host",
+            ));
         }
-        if config.api_key.trim().is_empty() {
+        if config.vendor != Vendor::Compatible && config.api_key.trim().is_empty() {
             return Err(OpenAiError::missing_credential(config.vendor));
         }
+        if !config.extra_headers.is_empty() && config.vendor != Vendor::Compatible {
+            return Err(OpenAiError::invalid_config(
+                "headers",
+                "custom HTTP headers are supported only for openai-chat-completions",
+            ));
+        }
+        validate_extra_headers(&config.extra_headers)?;
         Ok(())
     }
 
@@ -768,6 +897,19 @@ impl OpenAiConfig {
         self.max_tokens_for(model).min(self.output_ceiling(model))
     }
 
+    /// Returns the output budget to place on the wire for `model`, or `None` when omitted.
+    ///
+    /// Built-in vendors always send their effective output ceiling; [`Vendor::Compatible`] sends
+    /// `max_tokens` only when explicitly configured and omits the field otherwise.
+    #[must_use]
+    pub fn wire_max_tokens_for(&self, model: &str) -> Option<u32> {
+        if self.vendor == Vendor::Compatible {
+            self.max_tokens
+        } else {
+            Some(self.effective_max_tokens_for(model))
+        }
+    }
+
     /// Returns the documented limits and image support for `model` on this endpoint and wire.
     ///
     /// Evidence belongs to an exact model on a known endpoint: z.ai's API models, Inception's
@@ -781,6 +923,7 @@ impl OpenAiConfig {
         match self.vendor {
             Vendor::Zai => crate::zai::capabilities(self, model),
             Vendor::Inception => crate::inception::capabilities(self, model),
+            Vendor::Compatible => nanus_ports::ModelCapabilities::default(),
             Vendor::OpenAi => {
                 let official = matches!(
                     self.base_url.trim_end_matches('/'),
@@ -814,10 +957,21 @@ impl OpenAiConfig {
         }
     }
 
-    /// Returns the configured reasoning effort.
+    /// Returns the configured reasoning effort, defaulting to `Medium` when absent.
     #[must_use]
-    pub const fn reasoning_effort(&self) -> ReasoningEffort {
+    pub fn reasoning_effort(&self) -> ReasoningEffort {
+        self.reasoning_effort.unwrap_or(ReasoningEffort::Medium)
+    }
+
+    /// Returns the explicitly configured reasoning effort, or `None` when unset.
+    #[must_use]
+    pub const fn configured_reasoning_effort(&self) -> Option<ReasoningEffort> {
         self.reasoning_effort
+    }
+
+    /// Clears the configured reasoning effort so [`Vendor::Compatible`] omits it on the wire.
+    pub const fn clear_reasoning_effort(&mut self) {
+        self.reasoning_effort = None;
     }
 
     /// Returns the configured sampling temperature, if any.
@@ -852,7 +1006,7 @@ impl OpenAiConfig {
 
     /// Sets the reasoning effort.
     pub const fn set_reasoning_effort(&mut self, effort: ReasoningEffort) {
-        self.reasoning_effort = effort;
+        self.reasoning_effort = Some(effort);
     }
 
     /// Sets the sampling temperature.
@@ -885,6 +1039,97 @@ impl OpenAiConfig {
         self.base_url = base_url;
         Ok(())
     }
+}
+
+/// Returns `true` when `base_url` is an absolute `http://` or `https://` URL with a non-empty
+/// host and no whitespace or ASCII control characters.
+#[must_use]
+pub fn valid_base_url(base_url: &str) -> bool {
+    if base_url.is_empty()
+        || base_url != base_url.trim()
+        || base_url
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    !authority.is_empty()
+}
+
+/// Returns `true` when `name` names an authentication or transport-owned HTTP header that custom
+/// provider configurations must not override.
+#[must_use]
+pub fn is_forbidden_extra_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "host"
+            | "content-type"
+            | "content-length"
+            | "accept"
+            | "transfer-encoding"
+            | "connection"
+            | "chatgpt-account-id"
+            | "session-id"
+    )
+}
+
+/// Validates custom HTTP headers against count, size, HTTP syntax, uniqueness, and forbidden-name
+/// rules.
+///
+/// # Errors
+///
+/// Returns [`OpenAiError::InvalidConfig`] when any rule is violated. Header values are never
+/// included in the returned error.
+pub fn validate_extra_headers(headers: &[(String, String)]) -> Result<(), OpenAiError> {
+    if headers.len() > MAX_EXTRA_HEADERS {
+        return Err(OpenAiError::invalid_config(
+            "headers",
+            "at most 16 custom HTTP headers are allowed",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (name, value) in headers {
+        if name.is_empty()
+            || name.len() > MAX_HEADER_NAME_BYTES
+            || reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+        {
+            return Err(OpenAiError::invalid_config(
+                "headers",
+                "header name must be 1..=128 bytes of valid HTTP header syntax",
+            ));
+        }
+        if is_forbidden_extra_header(name) {
+            return Err(OpenAiError::invalid_config(
+                "headers",
+                "authentication and transport-owned HTTP headers cannot be set in headers",
+            ));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(OpenAiError::invalid_config(
+                "headers",
+                "duplicate custom HTTP header names (case-insensitive) are not allowed",
+            ));
+        }
+        if value.len() > MAX_HEADER_VALUE_BYTES
+            || reqwest::header::HeaderValue::from_str(value).is_err()
+        {
+            return Err(OpenAiError::invalid_config(
+                "headers",
+                "header value must be at most 1024 bytes of valid HTTP header syntax",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The spelling of a neutral effort on the wire.

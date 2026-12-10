@@ -80,7 +80,7 @@ async fn observe(frames: &[Value], limits: ResponseLimits) -> Vec<LlmEvent> {
     let stream = decode(
         response,
         endpoint,
-        Vendor::OpenAi,
+        Cow::Borrowed(crate::Vendor::OpenAi.as_str()),
         Decoder::Responses(Box::new(accumulator)),
         Some(limits),
     );
