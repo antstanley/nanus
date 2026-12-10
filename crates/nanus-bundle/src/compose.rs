@@ -37,7 +37,7 @@ pub use audit::{StockAuditRoutes, audit_routes};
 use crate::ToolRegistryHandle;
 use crate::agent_loop::AgentRunner;
 use crate::error::BundleError;
-use crate::provider::{Provider, Selection};
+use crate::provider::{DEFAULT_PLAN, Provider, ProviderEntry, ProviderId, Selection};
 use crate::renewal::{REFRESH_MARGIN, RenewingGrant, renew_and_store};
 use crate::selection::LastSelection;
 
@@ -363,8 +363,11 @@ impl Pending {
         // The effort a remembered selection asked for is put on the runner rather than into the
         // configuration, because it can name a step the configuration's field cannot. It goes on
         // before the origin is built, so the record says what the requests will carry rather
-        // than what the configuration happened to say.
-        if let Some(effort) = self.remembered_effort {
+        // than what the configuration happened to say — and only when the active model accepts
+        // effort steps, so removing `reasoning_effort` from a custom instance clears stale state.
+        if let Some(effort) = self.remembered_effort
+            && !runner.effort_levels(self.selection.model()).is_empty()
+        {
             runner.set_effort(Some(effort));
         }
         // Built before the adapters are moved into the harness, and from the same
@@ -499,13 +502,74 @@ impl ProviderSwitch {
     /// Returns the name of the provider in force.
     #[must_use]
     pub fn provider(&self) -> String {
-        self.selection.borrow().provider().name().to_owned()
+        self.selection.borrow().provider_name().to_owned()
     }
 
     /// Returns the plan in force.
     #[must_use]
     pub fn plan(&self) -> String {
-        self.selection.borrow().plan().name.to_owned()
+        self.selection.borrow().plan_name().to_owned()
+    }
+
+    /// Returns every provider (built-in and configured custom instances) this agent offers.
+    #[must_use]
+    pub fn catalogue(&self) -> Vec<ProviderEntry> {
+        crate::provider::catalogue_for(&self.config.providers)
+    }
+
+    /// Returns `true` when `name` names a built-in provider or a configured `[providers.<name>]`.
+    #[must_use]
+    pub fn has_provider(&self, name: &str) -> bool {
+        Provider::parse(name).is_some() || self.config.providers.contains_key(name)
+    }
+
+    /// Returns `true` when the active provider accepts free-form `/model <id>` values.
+    #[must_use]
+    pub fn allows_custom_models(&self) -> bool {
+        self.selection.borrow().allows_custom_models()
+    }
+
+    /// Returns `true` when `provider` requires a stored or environment credential.
+    #[must_use]
+    pub fn requires_credential(&self, provider: &str, _plan: Option<&str>) -> bool {
+        Provider::parse(provider).is_some()
+    }
+
+    /// Returns `true` when `provider`'s `plan` is reached with an OAuth authorization.
+    #[must_use]
+    pub fn credential_is_oauth(&self, provider: &str, plan: Option<&str>) -> bool {
+        Provider::parse(provider).is_some_and(|builtin| builtin.credential_is_oauth(plan))
+    }
+
+    /// Returns the environment variable fallback for `provider`'s `plan`, when it has one.
+    #[must_use]
+    pub fn credential_env(&self, provider: &str, plan: Option<&str>) -> Option<String> {
+        if let Some(builtin) = Provider::parse(provider) {
+            return builtin.credential_env(plan).map(str::to_owned);
+        }
+        self.config
+            .providers
+            .contains_key(provider)
+            .then(|| nanus_adapter_secret::EnvBackend::variable(provider))
+    }
+
+    /// Resolves the secret-store account name for `provider` and `plan`.
+    fn account_for(&self, provider: &str, plan: Option<&str>) -> Result<String, BundleError> {
+        if let Some(builtin) = Provider::parse(provider) {
+            return Ok(builtin.credential_account(plan).to_owned());
+        }
+        if self.config.providers.contains_key(provider) {
+            let plan_name = plan.unwrap_or(DEFAULT_PLAN);
+            if plan_name != DEFAULT_PLAN {
+                return Err(BundleError::config(format!(
+                    "unknown plan {plan_name:?} for {provider}: it offers {DEFAULT_PLAN}"
+                )));
+            }
+            return Ok(provider.to_owned());
+        }
+        Err(BundleError::config(format!(
+            "unknown provider {provider:?}"
+        )))
     }
 
     /// Returns the model the current provider will name in its next request.
@@ -519,11 +583,7 @@ impl ProviderSwitch {
     pub fn models(&self) -> Vec<String> {
         let selection = self.selection.borrow();
         let current = selection.model().to_owned();
-        let mut models: Vec<String> = selection
-            .models()
-            .iter()
-            .map(|id| (*id).to_owned())
-            .collect();
+        let mut models: Vec<String> = selection.models().to_vec();
         if !models.contains(&current) {
             models.insert(0, current);
         }
@@ -578,13 +638,13 @@ impl ProviderSwitch {
     ) -> Result<(LlmHandle, Selection), BundleError> {
         let current = self.selection_in_force();
         let mut config = self.config.clone();
-        config.provider = Some(current.provider().name().to_owned());
-        config.plan = Some(current.plan().name.to_owned());
+        config.provider = Some(current.provider_name().to_owned());
+        config.plan = Some(current.plan_name().to_owned());
         config.base_url = Some(current.endpoint().to_owned());
         config.model = Some(model.to_owned());
         let selection = Selection::resolve(&config)?;
         let credential = resolve_credential(&self.secrets, &selection).await?;
-        let llm = build_llm(&config, &selection, &credential, &self.secrets)?;
+        let llm = build_llm(&config, &selection, credential.as_ref(), &self.secrets)?;
         Ok((llm, selection))
     }
 
@@ -594,9 +654,12 @@ impl ProviderSwitch {
     /// two attempts has to be seen: the answer is what decides whether a switch can go ahead. The
     /// plan matters — z.ai's coding subscription has an account of its own, so an API key already
     /// stored is not one for it.
-    pub async fn has_credential(&self, provider: Provider, plan: Option<&str>) -> bool {
+    pub async fn has_credential(&self, provider: &str, plan: Option<&str>) -> bool {
+        let Ok(account) = self.account_for(provider, plan) else {
+            return false;
+        };
         matches!(
-            self.secrets.get(provider.credential_account(plan)).await,
+            self.secrets.get(&account).await,
             Ok(Some(ref secret)) if !secret.is_blank()
         )
     }
@@ -605,20 +668,21 @@ impl ProviderSwitch {
     ///
     /// # Errors
     ///
-    /// Returns [`BundleError::Config`] when the store refuses the write, so a key that could not be
-    /// saved is a sentence rather than a switch that silently cannot happen.
+    /// Returns [`BundleError::Config`] when the provider or plan is unknown or when the store
+    /// refuses the write, so a key that could not be saved is a sentence rather than a switch
+    /// that silently cannot happen.
     pub async fn set_credential(
         &self,
-        provider: Provider,
+        provider: &str,
         plan: Option<&str>,
         key: &str,
     ) -> Result<(), BundleError> {
         if key.trim().is_empty() {
             return Err(BundleError::config("a credential is not empty"));
         }
-        let account = provider.credential_account(plan);
+        let account = self.account_for(provider, plan)?;
         self.secrets
-            .set(account, key)
+            .set(&account, key)
             .await
             .map_err(|error| BundleError::config(format!("{account}: {error}")))
     }
@@ -667,13 +731,13 @@ impl ProviderSwitch {
     /// a switch cannot land on a provider a fresh run would refuse.
     pub async fn switch(
         &self,
-        provider: Provider,
+        provider: &str,
         plan: Option<&str>,
     ) -> Result<Vec<String>, BundleError> {
         let config = switched_config(&self.config, provider, plan);
         let selection = Selection::resolve(&config)?;
         let credential = resolve_credential(&self.secrets, &selection).await?;
-        let llm = build_llm(&config, &selection, &credential, &self.secrets)?;
+        let llm = build_llm(&config, &selection, credential.as_ref(), &self.secrets)?;
         // Read before the switch: what is being left, and the adapter it was sending through.
         let leaving = self.selection_in_force();
         let in_use = self.runner.llm();
@@ -687,6 +751,12 @@ impl ProviderSwitch {
         // differ, so it goes back to the adapter's own default rather than naming a step the new
         // model may not accept.
         self.runner.set_effort(None);
+        // Per-instance prompt budget follows the provider switch, queued behind held steps.
+        self.runner.set_context_budget(
+            selection
+                .instance_context_budget()
+                .and_then(core::num::NonZeroU32::new),
+        );
         *self.selection.borrow_mut() = selection;
         Ok(self.models())
     }
@@ -702,13 +772,13 @@ impl ProviderSwitch {
 /// or coming back to it — and dropped for any other, where it would carry the new provider's key
 /// to the old one's gateway. Dropping it for the same pair was the mirror of that mistake: a key
 /// issued by a gateway went to the provider's own host.
-fn switched_config(startup: &NanusConfig, provider: Provider, plan: Option<&str>) -> NanusConfig {
+fn switched_config(startup: &NanusConfig, provider: &str, plan: Option<&str>) -> NanusConfig {
     let mut config = startup.clone();
     // Asked before the fields it compares are overwritten.
-    if !LastSelection::same_route(startup, provider.name(), plan) {
+    if !LastSelection::same_route(startup, provider, plan) {
         config.base_url = None;
     }
-    config.provider = Some(provider.name().to_owned());
+    config.provider = Some(provider.to_owned());
     config.plan = plan.map(str::to_owned);
     config.model = None;
     config
@@ -764,6 +834,14 @@ pub fn apply_remembered(config: &mut NanusConfig, file: Option<&Path>) -> Option
 /// Returns [`BundleError::Config`] when the configuration or the API key is unusable,
 /// and [`BundleError::Session`] when the session store cannot be opened.
 pub async fn compose(config: &NanusConfig) -> Result<Pending, BundleError> {
+    compose_with_secrets(config, None).await
+}
+
+/// Shared implementation of [`compose`], allowing tests to inject a [`SecretHandle`] directly.
+async fn compose_with_secrets(
+    config: &NanusConfig,
+    injected_secrets: Option<SecretHandle>,
+) -> Result<Pending, BundleError> {
     // Everything this composition keeps — sessions, file-backed secrets, the archive, the
     // remembered selection by default — is under one home, and the configuration decides which:
     // see [`store_home`]. Resolved once, so no two of them can disagree.
@@ -784,7 +862,10 @@ pub async fn compose(config: &NanusConfig) -> Result<Pending, BundleError> {
     let selection = Selection::resolve(&config)?;
     // The secret stores are consulted by *account*, which is the provider's name, so
     // a key stored for one provider can never be sent to another.
-    let secrets = secrets_in(&config, &home)?.handle();
+    let secrets = match injected_secrets {
+        Some(secrets) => secrets,
+        None => secrets_in(&config, &home)?.handle(),
+    };
     // A missing credential is the one failure an agent may start *through*: the interface opens
     // so the reader can supply one with `/provider`, and the placeholder reports it on the first
     // request. Every other failure still refuses to compose.
@@ -850,7 +931,7 @@ async fn build_adapter(
     secrets: &SecretHandle,
 ) -> Result<LlmHandle, BundleError> {
     let credential = resolve_credential(secrets, selection).await?;
-    build_llm(config, selection, &credential, secrets)
+    build_llm(config, selection, credential.as_ref(), secrets)
 }
 
 /// Resolves the credential the selected provider needs.
@@ -860,14 +941,18 @@ async fn build_adapter(
 /// variable a CI job exports are all answered here, and the first one that has a value
 /// wins.
 ///
+/// Returns `Ok(None)` when the selection treats credentials as optional (`openai-chat-completions`
+/// custom instances) and no store holds a value. Store read failures are still surfaced as
+/// [`BundleError::Credential`] so an unreadable store never silently drops authentication.
+///
 /// # Errors
 ///
-/// Returns [`BundleError::Credential`] when no store holds a credential, and the sentence
-/// names both ways to supply one, because either may be the one a reader can act on.
+/// Returns [`BundleError::Credential`] when a required credential is missing or when a store
+/// refuses to answer.
 pub(crate) async fn resolve_credential(
     secrets: &SecretHandle,
     selection: &Selection,
-) -> Result<Secret, BundleError> {
+) -> Result<Option<Secret>, BundleError> {
     let account = selection.credential_account();
     // A plan reached with an authorization has no variable to name and nothing to type: it is
     // completed in a browser, whichever door the reader came through, so the sentence names the two
@@ -885,14 +970,18 @@ pub(crate) async fn resolve_credential(
             // An authorization is a grant rather than a key, so an expired one is renewed here
             // rather than sent and refused.
             if selection.credential_is_oauth() {
-                renew(secrets, selection, secret).await
+                renew(secrets, selection, secret).await.map(Some)
             } else {
-                Ok(secret)
+                Ok(Some(secret))
             }
         }
+        Ok(_) if !selection.requires_credential() => Ok(None),
         Ok(_) => Err(BundleError::credential(format!(
             "no credential for {account}: {hint}"
         ))),
+        // An unavailable platform store (for example a missing keychain binary) is not a
+        // refusal when credentials are optional and no fallback held a value.
+        Err(error) if !selection.requires_credential() && error.is_unavailable() => Ok(None),
         // The store failed rather than answering, so its own sentence is kept: a
         // locked keychain is a different problem from an unset key, and the fix is
         // different too.
@@ -1070,30 +1159,82 @@ pub fn store_home(config: &NanusConfig) -> Result<PathBuf, BundleError> {
 pub(crate) fn build_llm(
     config: &NanusConfig,
     selection: &Selection,
-    key: &Secret,
+    key: Option<&Secret>,
     secrets: &SecretHandle,
 ) -> Result<LlmHandle, BundleError> {
     let port: Box<dyn LlmPort> = match selection.provider() {
-        Provider::DeepSeek => Box::new(build_deepseek(config, selection, key)?),
-        Provider::Zai => Box::new(build_compatible(Vendor::Zai, config, selection, key)?),
-        // Which wire an `OpenAI` request takes is the *plan's* fact, not the credential's: the
-        // `ChatGPT` backend serves the Responses API because that is the endpoint it is, and the
-        // subscription plan names it. The credential decides only how the request authenticates.
-        Provider::OpenAi if matches!(selection.protocol(), Protocol::Responses) => {
-            Box::new(renewing(
-                build_responses(config, selection, key)?,
-                selection,
-                key,
-                secrets,
-            )?)
+        ProviderId::Custom(_) => Box::new(build_custom_compatible(config, selection, key)?),
+        ProviderId::Builtin(builtin) => {
+            let key = key.ok_or_else(|| {
+                BundleError::credential(format!(
+                    "no credential for {}",
+                    selection.credential_account()
+                ))
+            })?;
+            match builtin {
+                Provider::DeepSeek => Box::new(build_deepseek(config, selection, key)?),
+                Provider::Zai => Box::new(build_compatible(Vendor::Zai, config, selection, key)?),
+                // Which wire an `OpenAI` request takes is the *plan's* fact, not the credential's:
+                // the `ChatGPT` backend serves the Responses API because that is the endpoint it
+                // is, and the subscription plan names it. The credential decides only how the
+                // request authenticates.
+                Provider::OpenAi if matches!(selection.protocol(), Protocol::Responses) => {
+                    Box::new(renewing(
+                        build_responses(config, selection, key)?,
+                        selection,
+                        key,
+                        secrets,
+                    )?)
+                }
+                Provider::OpenAi => {
+                    Box::new(build_compatible(Vendor::OpenAi, config, selection, key)?)
+                }
+                Provider::Inception => {
+                    Box::new(build_compatible(Vendor::Inception, config, selection, key)?)
+                }
+                Provider::Anthropic => Box::new(build_anthropic(config, selection, key)?),
+            }
         }
-        Provider::OpenAi => Box::new(build_compatible(Vendor::OpenAi, config, selection, key)?),
-        Provider::Inception => {
-            Box::new(build_compatible(Vendor::Inception, config, selection, key)?)
-        }
-        Provider::Anthropic => Box::new(build_anthropic(config, selection, key)?),
     };
     Ok(Rc::new(port))
+}
+
+/// Builds the adapter for a user-configured `[providers.<name>]` (`openai-chat-completions`)
+/// instance.
+fn build_custom_compatible(
+    config: &NanusConfig,
+    selection: &Selection,
+    key: Option<&Secret>,
+) -> Result<OpenAiLlm, BundleError> {
+    let api_key = key.map_or("", Secret::expose);
+    let mut adapter = OpenAiConfig::with_base_url(
+        Vendor::Compatible,
+        selection.model(),
+        api_key,
+        selection.endpoint(),
+    );
+    adapter
+        .set_provider_label(selection.provider_name())
+        .map_err(|error| BundleError::config(error.to_string()))?;
+    adapter.set_protocol(Protocol::ChatCompletions);
+    adapter.set_stream_usage(selection.stream_usage());
+    adapter
+        .set_extra_headers(
+            selection
+                .headers()
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        )
+        .map_err(|error| BundleError::config(error.to_string()))?;
+    if let Some(max_tokens) = selection.configured_max_tokens(config.max_tokens) {
+        adapter
+            .set_max_tokens(max_tokens)
+            .map_err(|error| BundleError::config(error.to_string()))?;
+    }
+    if let Some(effort) = selection.optional_effort(config.reasoning_effort) {
+        adapter.set_reasoning_effort(effort);
+    }
+    OpenAiLlm::new(adapter).map_err(|error| BundleError::config(error.to_string()))
 }
 
 /// Builds the Responses adapter a `ChatGPT` subscription is reached through.
@@ -1141,9 +1282,20 @@ fn renewing(
     key: &Secret,
     secrets: &SecretHandle,
 ) -> Result<OpenAiLlm, BundleError> {
+    let Some(account) = selection
+        .builtin_plan()
+        .and_then(|plan| plan.credential)
+        .map(crate::provider::PlanCredential::account)
+    else {
+        return Err(BundleError::config(format!(
+            "provider `{}` plan `{}` does not use an OAuth grant",
+            selection.provider().name(),
+            selection.plan_name()
+        )));
+    };
     let tokens = oauth::Tokens::decode(key.expose())
         .map_err(|error| BundleError::config(error.to_string()))?;
-    let grant = RenewingGrant::new(Rc::clone(secrets), selection.credential_account(), tokens);
+    let grant = RenewingGrant::new(Rc::clone(secrets), account, tokens);
     Ok(adapter.with_bearer_source(Rc::new(grant)))
 }
 
@@ -1319,6 +1471,12 @@ fn build_runner(
     } else {
         runner
     };
+    if let Some(budget) = selection
+        .instance_context_budget()
+        .and_then(core::num::NonZeroU32::new)
+    {
+        runner.set_context_budget(Some(budget));
+    }
     let runner = with_working_target(runner, config)?
         .with_context_cold_fit(config.context_cold_fit)
         .with_context_hide_break_even(config.context_hide_break_even);
@@ -1558,7 +1716,7 @@ mod tests {
         let mut config = through_a_gateway();
         let _effort = apply_remembered(&mut config, Some(&file));
         let selection = Selection::resolve(&config).expect("resolves");
-        assert_eq!(selection.provider(), Provider::Anthropic);
+        assert_eq!(*selection.provider(), Provider::Anthropic);
         assert_eq!(selection.credential_account(), "anthropic");
         assert_eq!(
             selection.endpoint(),
@@ -1580,14 +1738,14 @@ mod tests {
     fn a_switch_keeps_the_gateway_only_for_the_provider_and_plan_it_was_written_for() {
         let startup = through_a_gateway();
 
-        let away = switched_config(&startup, Provider::Anthropic, None);
+        let away = switched_config(&startup, "anthropic", None);
         let selection = Selection::resolve(&away).expect("resolves");
         assert_eq!(
             selection.endpoint(),
             nanus_adapter_anthropic::DEFAULT_BASE_URL
         );
 
-        let other_plan = switched_config(&startup, Provider::OpenAi, Some("subscription"));
+        let other_plan = switched_config(&startup, "openai", Some("subscription"));
         let selection = Selection::resolve(&other_plan).expect("resolves");
         assert_eq!(
             selection.endpoint(),
@@ -1595,7 +1753,7 @@ mod tests {
         );
 
         for plan in [None, Some("api")] {
-            let same = switched_config(&startup, Provider::OpenAi, plan);
+            let same = switched_config(&startup, "openai", plan);
             let selection = Selection::resolve(&same).expect("resolves");
             assert_eq!(
                 selection.endpoint(),
@@ -1648,10 +1806,12 @@ mod tests {
             let request =
                 nanus_ports::ChatRequest::new(model, vec![nanus_domain::Message::user("hi")]);
             match selection.provider() {
-                Provider::Anthropic => build_anthropic(config, &selection, &key)
-                    .unwrap()
-                    .encode(&request)["max_tokens"]
-                    .clone(),
+                ProviderId::Builtin(Provider::Anthropic) => {
+                    build_anthropic(config, &selection, &key)
+                        .unwrap()
+                        .encode(&request)["max_tokens"]
+                        .clone()
+                }
                 _ => build_deepseek(config, &selection, &key)
                     .unwrap()
                     .encode(&request)["max_tokens"]
@@ -1997,30 +2157,28 @@ mod tests {
     fn a_switch_queued_behind_a_held_step_does_not_move_the_helper_route_until_the_step_ends() {
         nanus_kernel::runtime::block_on(async {
             let switch = switch_with_every_credential().await;
-            let started = switch.selection_in_force().provider();
+            let started = switch.selection_in_force().provider().clone();
             assert_ne!(started, Provider::Anthropic);
             let held = switch.runner.hold_selection(true).expect("a hold");
-            switch
-                .switch(Provider::Anthropic, None)
-                .await
-                .expect("a switch");
+            switch.switch("anthropic", None).await.expect("a switch");
             assert_eq!(switch.provider(), "anthropic", "the choice is reported");
-            assert_eq!(switch.selection_in_force().provider(), started);
+            assert_eq!(*switch.selection_in_force().provider(), started);
             let (_, helper) = switch.adapter_for("a-helper-model").await.expect("a route");
-            assert_eq!(helper.provider(), started, "the helper stays with the step");
+            assert_eq!(
+                *helper.provider(),
+                started,
+                "the helper stays with the step"
+            );
             drop(held);
-            assert_eq!(switch.selection_in_force().provider(), Provider::Anthropic);
+            assert_eq!(*switch.selection_in_force().provider(), Provider::Anthropic);
             let (_, helper) = switch.adapter_for("a-helper-model").await.expect("a route");
-            assert_eq!(helper.provider(), Provider::Anthropic);
+            assert_eq!(*helper.provider(), Provider::Anthropic);
 
             // The other direction: with no step holding the selection, a switch is in force at
             // once.
             let unheld = switch_with_every_credential().await;
-            unheld
-                .switch(Provider::Anthropic, None)
-                .await
-                .expect("a switch");
-            assert_eq!(unheld.selection_in_force().provider(), Provider::Anthropic);
+            unheld.switch("anthropic", None).await.expect("a switch");
+            assert_eq!(*unheld.selection_in_force().provider(), Provider::Anthropic);
         });
     }
 
@@ -2036,5 +2194,410 @@ mod tests {
             panic!("a missing credential is reported as a credential error");
         };
         assert!(message.contains("nanus auth set"), "{message}");
+    }
+
+    /// A `SecretPort` that fails every read, simulating a locked keychain or unreadable file.
+    struct FailingSecrets;
+
+    impl SecretPort for FailingSecrets {
+        fn get<'a>(
+            &'a self,
+            account: &'a str,
+        ) -> nanus_ports::LocalBoxFuture<'a, nanus_ports::SecretResult<Option<Secret>>> {
+            let account = account.to_owned();
+            let message = format!("keychain locked for {account}");
+            Box::pin(async move {
+                Err(nanus_ports::SecretError::refused(
+                    "failing", "read", &account, message,
+                ))
+            })
+        }
+
+        fn set<'a>(
+            &'a self,
+            _account: &'a str,
+            _secret: &'a str,
+        ) -> nanus_ports::LocalBoxFuture<'a, nanus_ports::SecretResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn clear<'a>(
+            &'a self,
+            _account: &'a str,
+        ) -> nanus_ports::LocalBoxFuture<'a, nanus_ports::SecretResult<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn backend(&self) -> &'static str {
+            "failing"
+        }
+    }
+
+    /// A `SecretPort` reporting `Unavailable` (for example a missing platform keychain binary).
+    struct UnavailableSecrets;
+
+    impl SecretPort for UnavailableSecrets {
+        fn get<'a>(
+            &'a self,
+            _account: &'a str,
+        ) -> nanus_ports::LocalBoxFuture<'a, nanus_ports::SecretResult<Option<Secret>>> {
+            Box::pin(async {
+                Err(nanus_ports::SecretError::unavailable(
+                    "keychain",
+                    "security binary not found",
+                ))
+            })
+        }
+
+        fn set<'a>(
+            &'a self,
+            _account: &'a str,
+            _secret: &'a str,
+        ) -> nanus_ports::LocalBoxFuture<'a, nanus_ports::SecretResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn clear<'a>(
+            &'a self,
+            _account: &'a str,
+        ) -> nanus_ports::LocalBoxFuture<'a, nanus_ports::SecretResult<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn backend(&self) -> &'static str {
+            "unavailable"
+        }
+    }
+
+    /// Helper building a custom `openai-chat-completions` instance definition.
+    fn custom_instance(base_url: &str, model: &str) -> nanus_adapter_config::CustomProviderConfig {
+        nanus_adapter_config::CustomProviderConfig {
+            kind: nanus_adapter_config::CustomProviderKind::OpenAiChatCompletions,
+            base_url: base_url.to_owned(),
+            model: Some(model.to_owned()),
+            models: Vec::new(),
+            max_tokens: None,
+            context_budget: None,
+            reasoning_effort: None,
+            stream_usage: true,
+            headers: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn switching_between_custom_instances_swaps_all_instance_settings_and_queues_budget_on_hold() {
+        nanus_kernel::runtime::block_on(async {
+            let mut ollama = custom_instance("http://127.0.0.1:11434/v1", "qwen2.5-coder:32b");
+            ollama.models = vec![
+                String::from("qwen2.5-coder:32b"),
+                String::from("llama3.3:70b"),
+            ];
+            ollama.context_budget = Some(32_000);
+            ollama.stream_usage = false;
+            ollama
+                .headers
+                .insert(String::from("X-Local"), String::from("ollama"));
+
+            let mut openrouter = custom_instance("https://openrouter.ai/api/v1", "openai/gpt-4o");
+            openrouter.max_tokens = Some(4096);
+            openrouter.context_budget = Some(128_000);
+            openrouter.reasoning_effort = Some(nanus_adapter_config::ReasoningEffort::High);
+            openrouter.stream_usage = true;
+            openrouter
+                .headers
+                .insert(String::from("X-Title"), String::from("nanus"));
+
+            let mut config = NanusConfig {
+                provider: Some(String::from("ollama")),
+                ..NanusConfig::default()
+            };
+            config.providers.insert(String::from("ollama"), ollama);
+            config
+                .providers
+                .insert(String::from("openrouter"), openrouter);
+
+            let selection = Selection::resolve(&config).expect("ollama resolves");
+            let secrets: SecretHandle = Rc::new(Box::new(NoSecrets));
+            let llm = build_adapter(&config, &selection, &secrets)
+                .await
+                .expect("keyless ollama builds");
+            let tools = ToolRegistryHandle::new(nanus_domain::ToolRegistry::new());
+            let clock = SystemClock::new().handle();
+            let runner = build_runner(&llm, &tools, &config, &selection, Path::new("/"), &clock)
+                .expect("a runner");
+            let switch = ProviderSwitch {
+                config,
+                secrets,
+                runner: Rc::new(runner),
+                selection: core::cell::RefCell::new(selection),
+                outgoing: core::cell::RefCell::new(None),
+                selection_file: None,
+            };
+
+            assert_eq!(switch.runner.context_budget(), 32_000);
+            assert_eq!(switch.runner.effort_levels("qwen2.5-coder:32b"), &[]);
+            assert!(switch.allows_custom_models());
+            assert!(!switch.requires_credential("ollama", None));
+
+            // Hold the selection, then switch to openrouter: the runner keeps ollama's adapter,
+            // model, effort, and 32k budget until the hold drops.
+            let held = switch.runner.hold_selection(true).expect("a hold");
+            let models = switch
+                .switch("openrouter", None)
+                .await
+                .expect("switch to openrouter");
+            assert_eq!(models, vec![String::from("openai/gpt-4o")]);
+            assert_eq!(switch.runner.model(), "qwen2.5-coder:32b");
+            assert_eq!(switch.runner.context_budget(), 32_000);
+            assert_eq!(switch.selection_in_force().provider_name(), "ollama");
+            assert_eq!(
+                switch.selection_in_force().headers().get("X-Local"),
+                Some(&String::from("ollama"))
+            );
+
+            drop(held);
+            assert_eq!(switch.runner.model(), "openai/gpt-4o");
+            assert_eq!(switch.runner.context_budget(), 128_000);
+            assert_eq!(
+                switch.runner.effort(),
+                Some(ReasoningEffort::High),
+                "openrouter configured effort takes effect"
+            );
+            assert_eq!(switch.selection_in_force().provider_name(), "openrouter");
+            assert_eq!(
+                switch.selection_in_force().endpoint(),
+                "https://openrouter.ai/api/v1"
+            );
+            assert!(
+                switch
+                    .selection_in_force()
+                    .headers()
+                    .get("X-Local")
+                    .is_none()
+            );
+            assert_eq!(
+                switch.selection_in_force().headers().get("X-Title"),
+                Some(&String::from("nanus"))
+            );
+            assert!(switch.selection_in_force().stream_usage());
+            assert_eq!(
+                switch.selection_in_force().configured_max_tokens(None),
+                Some(4096)
+            );
+        });
+    }
+
+    #[test]
+    fn failed_switch_preserves_state_and_double_switch_on_hold_lands_on_final_budget() {
+        nanus_kernel::runtime::block_on(async {
+            let mut ollama = custom_instance("http://127.0.0.1:11434/v1", "qwen2.5-coder:32b");
+            ollama.context_budget = Some(32_000);
+            let mut openrouter = custom_instance("https://openrouter.ai/api/v1", "openai/gpt-4o");
+            openrouter.context_budget = Some(128_000);
+            let unbounded = custom_instance("http://127.0.0.1:8000/v1", "llama3");
+
+            let mut config = NanusConfig {
+                provider: Some(String::from("openrouter")),
+                ..NanusConfig::default()
+            };
+            config.providers.insert(String::from("ollama"), ollama);
+            config
+                .providers
+                .insert(String::from("openrouter"), openrouter);
+            config
+                .providers
+                .insert(String::from("unbounded"), unbounded);
+
+            let selection = Selection::resolve(&config).expect("openrouter resolves");
+            let secrets: SecretHandle = Rc::new(Box::new(NoSecrets));
+            let llm = build_adapter(&config, &selection, &secrets)
+                .await
+                .expect("openrouter llm");
+            let tools = ToolRegistryHandle::new(nanus_domain::ToolRegistry::new());
+            let clock = SystemClock::new().handle();
+            let runner = build_runner(&llm, &tools, &config, &selection, Path::new("/"), &clock)
+                .expect("runner");
+            let switch = ProviderSwitch {
+                config,
+                secrets,
+                runner: Rc::new(runner),
+                selection: core::cell::RefCell::new(selection),
+                outgoing: core::cell::RefCell::new(None),
+                selection_file: None,
+            };
+            assert_eq!(switch.runner.context_budget(), 128_000);
+
+            // A failed switch leaves the runner and selection untouched.
+            assert!(switch.switch("openrouter", Some("coding")).await.is_err());
+            assert_eq!(switch.selection_in_force().provider_name(), "openrouter");
+            assert_eq!(switch.runner.context_budget(), 128_000);
+
+            // Double-switching during a single hold (Some(32_000) -> None) lands on the final
+            // state atomically once the hold drops.
+            let held = switch.runner.hold_selection(true).expect("hold");
+            switch.switch("ollama", None).await.expect("queue ollama");
+            switch
+                .switch("unbounded", None)
+                .await
+                .expect("queue unbounded");
+            assert_eq!(switch.runner.context_budget(), 128_000);
+            drop(held);
+            assert_eq!(switch.selection_in_force().provider_name(), "unbounded");
+            assert_eq!(
+                switch.runner.context_budget(),
+                nanus_domain::DEFAULT_CONTEXT_BUDGET
+            );
+        });
+    }
+
+    #[test]
+    fn a_secret_store_read_error_surfaces_for_custom_instances_and_marks_compose_unconfigured() {
+        use futures::StreamExt as _;
+
+        let scratch = std::env::temp_dir().join(format!(
+            "nanus-custom-failing-secrets-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let workspace = scratch.join("workspace");
+        let home = scratch.join("home");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&home).expect("home");
+
+        let mut config = NanusConfig {
+            provider: Some(String::from("ollama")),
+            workspace_root: Some(workspace),
+            home: Some(home),
+            remember_selection: false,
+            ..NanusConfig::default()
+        };
+        config.providers.insert(
+            String::from("ollama"),
+            custom_instance("http://127.0.0.1:11434/v1", "qwen2.5-coder:32b"),
+        );
+
+        let selection = Selection::resolve(&config).expect("ollama resolves");
+        let failing: SecretHandle = Rc::new(Box::new(FailingSecrets));
+
+        // 1. resolve_credential returns Err(BundleError::Credential).
+        let direct = nanus_kernel::runtime::block_on(resolve_credential(&failing, &selection));
+        let Err(BundleError::Credential(message)) = direct else {
+            panic!("store read error must surface as BundleError::Credential");
+        };
+        assert!(message.contains("keychain locked for ollama"), "{message}");
+
+        // 2. compose_with_secrets installs UnconfiguredLlm with configured() == false.
+        let pending = nanus_kernel::runtime::block_on(compose_with_secrets(
+            &config,
+            Some(Rc::clone(&failing)),
+        ))
+        .expect("compose starts unconfigured rather than silently sending keyless HTTP");
+        assert!(!pending.configured());
+        let harness = pending.start().expect("unconfigured harness mounts");
+        assert!(!harness.configured());
+
+        // 3. The first request fails with the store error rather than hitting the network.
+        let llm = harness.runner.llm();
+        let req = nanus_ports::ChatRequest::new(
+            "qwen2.5-coder:32b",
+            vec![nanus_domain::Message::user("hi")],
+        );
+        let first = nanus_kernel::runtime::block_on(async { llm.stream_chat(req).next().await });
+        assert!(
+            matches!(
+                first,
+                Some(LlmEvent::Error(ref msg)) if msg.contains("keychain locked for ollama")
+            ),
+            "{first:?}"
+        );
+
+        // 4. ProviderSwitch::switch also returns Err(BundleError::Credential).
+        let switched = nanus_kernel::runtime::block_on(harness.switch.switch("ollama", None));
+        assert!(
+            matches!(
+                switched,
+                Err(BundleError::Credential(ref msg)) if msg.contains("keychain locked for ollama")
+            ),
+            "{switched:?}"
+        );
+
+        harness.shutdown().expect("shutdown");
+
+        // 5. Contrast: SecretError::Unavailable (missing platform store binary, not a refusal)
+        // lets an optional-credential custom provider compose keyless while still failing a
+        // built-in provider that requires credentials.
+        let unavailable: SecretHandle = Rc::new(Box::new(UnavailableSecrets));
+        let optional =
+            nanus_kernel::runtime::block_on(resolve_credential(&unavailable, &selection));
+        assert!(matches!(optional, Ok(None)), "{optional:?}");
+        let builtin = Selection::default_for(Provider::DeepSeek);
+        let required = nanus_kernel::runtime::block_on(resolve_credential(&unavailable, &builtin));
+        assert!(
+            matches!(required, Err(BundleError::Credential(_))),
+            "{required:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn remembered_effort_is_ignored_when_custom_instance_has_no_effort_steps_and_applied_when_set()
+    {
+        let scratch = std::env::temp_dir().join(format!(
+            "nanus-custom-remembered-effort-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let workspace = scratch.join("workspace");
+        let home = scratch.join("home");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&home).expect("home");
+
+        LastSelection {
+            provider: Some(String::from("ollama")),
+            plan: Some(String::from("api")),
+            model: Some(String::from("qwen2.5-coder:32b")),
+            effort: Some(String::from("high")),
+        }
+        .save(&home)
+        .expect("save selection");
+
+        // Case 1: reasoning_effort unset -> stale remembered effort ignored.
+        let mut config = NanusConfig {
+            workspace_root: Some(workspace),
+            home: Some(home),
+            ..NanusConfig::default()
+        };
+        config.providers.insert(
+            String::from("ollama"),
+            custom_instance("http://127.0.0.1:11434/v1", "qwen2.5-coder:32b"),
+        );
+        let no_secrets: SecretHandle = Rc::new(Box::new(NoSecrets));
+        let pending = nanus_kernel::runtime::block_on(compose_with_secrets(
+            &config,
+            Some(Rc::clone(&no_secrets)),
+        ))
+        .expect("compose");
+        let harness = pending.start().expect("start");
+        assert_eq!(harness.runner.effort(), None);
+        assert_eq!(harness.origin.effort, None);
+        harness.shutdown().expect("shutdown");
+
+        // Case 2: reasoning_effort configured -> remembered effort applied.
+        let mut configured_ollama =
+            custom_instance("http://127.0.0.1:11434/v1", "qwen2.5-coder:32b");
+        configured_ollama.reasoning_effort = Some(nanus_adapter_config::ReasoningEffort::Low);
+        config
+            .providers
+            .insert(String::from("ollama"), configured_ollama);
+        let pending =
+            nanus_kernel::runtime::block_on(compose_with_secrets(&config, Some(no_secrets)))
+                .expect("compose");
+        let harness = pending.start().expect("start");
+        assert_eq!(harness.runner.effort(), Some(ReasoningEffort::High));
+        assert_eq!(harness.origin.effort.as_deref(), Some("high"));
+        harness.shutdown().expect("shutdown");
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

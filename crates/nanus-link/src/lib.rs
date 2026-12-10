@@ -65,7 +65,8 @@ pub mod wire;
 pub use client::{Attachment, Client};
 pub use error::{LinkError, LinkResult};
 pub use protocol::{
-    AgentInfo, ContextAction, Frame, GoalAction, GoalInfo, GoalState, Request, decode, encode,
+    AgentInfo, ContextAction, Frame, GoalAction, GoalInfo, GoalState, MAX_OFFERED_MODELS, Request,
+    decode, encode,
 };
 #[cfg(feature = "server")]
 pub use server::{Agent, Parts, bind, serve};

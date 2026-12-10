@@ -103,6 +103,7 @@ pub fn support(config: &OpenAiConfig, model: &str) -> ManagedSupport {
                 && crate::inception::tool_support(config, model, None)
                     != ToolCallSupport::Unsupported
         }
+        Vendor::Compatible => false,
     };
     if (chat && exact) || responses_supported(config, model) {
         ManagedSupport::Supported {

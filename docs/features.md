@@ -261,9 +261,7 @@ why the goal tools are five and not fifteen.
 
 ## Model providers
 
-Five providers, selected with `provider` in the configuration. Each is an adapter
-that implements `LlmPort`, and nothing in the tools, the domain, or the loop knows
-which one is in use.
+Five built-in providers plus any number of named `openai-chat-completions` instances defined under `[providers.<name>]`, selected with `provider` in the configuration. Each is an adapter that implements `LlmPort`, and nothing in the tools, the domain, or the loop knows which one is in use.
 
 | Provider             | Adapter                   | Models offered                                                                                                              | Plans                  |
 | -------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
@@ -423,12 +421,8 @@ models serve other endpoints or arrangements and are not offered as chat models.
 - **Retired model ids do not resolve**, and a model id belongs to the provider that
   offers it: naming a DeepSeek id with `provider = "openai"` is a request the
   provider refuses rather than a quiet substitution.
-- **An agent whose provider has no credential still starts.** The composition
-  substitutes a placeholder adapter that names the model that would answer and reports
-  the missing credential on the first request, so the interface opens and the reader can
-  configure a provider with `/provider` rather than being refused the program. Every
-  other failure to compose still refuses. See
-  [switching providers](tui.md#switching-providers).
+- **An agent whose built-in provider has no credential still starts.** The composition substitutes a placeholder adapter that names the model that would answer and reports the missing credential on the first request, so the interface opens and the reader can configure a provider with `/provider` rather than being refused the program. Custom `openai-chat-completions` instances treat credentials as optional: when no credential is stored they compose ready and omit the `Authorization` header, and only a secret-store read error falls back to the placeholder. Every other failure to compose still refuses. See [switching providers](tui.md#switching-providers).
+- **Generic `openai-chat-completions` instances (`[providers.<name>]`).** A configuration may define multiple named instances of `type = "openai-chat-completions"`, each with its own `base_url`, optional `model` and `models` list (up to 32), optional `max_tokens`, `context_budget`, and `reasoning_effort`, optional `stream_usage = false` to omit `stream_options`, and up to 16 validated non-secret static HTTP headers under `[providers.<name>.headers]`. Every instance speaks Chat Completions (`/chat/completions`) only and never routes to the Responses API. `max_tokens` and `reasoning_effort` are omitted on the wire unless explicitly configured, `/model <id>` accepts free-form model ids while `Alt+P` cycles the offered list, and credentials are optional (`<name>` / `<NAME>_API_KEY`). Custom instances carry no declared model limits, image profile, or managed-context evidence, so legacy context fitting applies while managed context, `read_image`, and `read_video` analysis refuse before HTTP.
 - **`nanus config` reports the resolution**, so which provider, plan, model, and
   endpoint a run will use is answerable without running it.
 - **The provider seam is the boundary.** `LlmPort` is the port, `nanus-bundle`
@@ -474,17 +468,11 @@ field of any type that reaches a log.
   `nanus auth clear <provider>` removes either, and `nanus auth status` reports which
   providers have one. The value is never printed, and never taken as an argument,
   so it does not appear in a process list.
-- **A chain of stores**, tried in order: the macOS keychain, a `0600` file under
-  `<nanus home>/secrets/`, then the provider's environment variable
-  (`DEEPSEEK_API_KEY`, `ZAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`). The
-  first store holding a value answers, and a store that cannot answer — a locked
-  keychain on a detached service — does not hide a value another store holds.
+- **A chain of stores**, tried in order: the macOS keychain, a `0600` file under `<nanus home>/secrets/`, then the provider's environment variable (`DEEPSEEK_API_KEY`, `ZAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `INCEPTION_API_KEY`, or `<NAME>_API_KEY` for a configured `[providers.<name>]` instance). The first store holding a value answers, and a store that cannot answer — a locked keychain on a detached service — does not hide a value another store holds.
 - **Filed under a service name**, `nanus` unless the configuration's `credential_service` names
   another, in the keychain and the file store alike, so a host with
   [a home of its own](#a-home-of-its-own) keeps its keychain items apart from the terminal's too.
-- **The account names what the key is for**: the provider's name, or the provider and plan joined
-  for a plan with a key of its own (`zai:coding`), so a key stored for one provider or plan can
-  never be sent to another.
+- **The account names what the key is for**: the provider's name, a custom instance's name (`<name>` under `[providers.<name>]`), or the provider and plan joined for a plan with a key of its own (`zai:coding`), so a key stored for one provider, plan, or custom instance can never be sent to another. Custom `openai-chat-completions` instances treat credentials as optional and send no `Authorization` header when none is stored.
 - **The stores are a port.** `SecretPort` is the boundary and each store is a
   `SecretBackend`, so another platform store is an implementation rather than a
   change to the harness. Only the macOS keychain and the file and environment
@@ -544,10 +532,7 @@ A session is the conversation, written down as it happens. See
 
 ## Configuration
 
-A flat TOML file at `<platform config dir>/nanus/config.toml`, every field
-defaulted, with a real `config_version` migration chain. Unknown keys are
-ignored, and there is no field that can hold a credential. See
-[configuration](../crates/nanus-adapter-config).
+A TOML file at `<platform config dir>/nanus/config.toml` — flat top-level keys plus optional `[providers.<name>]` tables for named custom instances — every field defaulted, with a real `config_version` migration chain. Unknown keys are ignored, and there is no field that can hold a credential. See [configuration](../crates/nanus-adapter-config).
 
 Every provider field is optional, and absent means "the provider's own answer
 applies": a file that names none of them runs `deepseek` with its own host and
@@ -557,12 +542,12 @@ this build offers.
 
 | Field                   | Default                           | Values                                                                                                                    |
 | ----------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `provider`              | `deepseek`                        | `deepseek`, `zai`, `anthropic`, `openai`, `inception`                                                                     |
+| `provider`              | `deepseek`                        | `deepseek`, `zai`, `anthropic`, `openai`, `inception`, or any `<name>` defined under `[providers.<name>]` |
 | `plan`                  | the provider's default            | `api`, `coding` (z.ai), `subscription` (OpenAI, authorized with OAuth)                                                    |
 | `base_url`              | the plan's endpoint               | an override, for a proxy or a gateway It belongs to the `provider` and `plan` written beside it: a switch to another one — live, or remembered at the next start — uses that one's own endpoint, so its key is never posted here. |
 | `model`                 | the plan's or provider's default  | any id the provider serves                                                                                                |
-| `max_tokens`            | the model's output ceiling        | per-response budget, capped at the model's ceiling                                                                        |
-| `reasoning_effort`      | the plan's default, then `medium` | `minimal`, `low`, `medium`, `high`                                                                                        |
+| `max_tokens`            | the model's output ceiling (omitted for custom instances) | per-response budget, capped at the model's ceiling for built-ins                                                          |
+| `reasoning_effort`      | the plan's default, then `medium` (omitted for custom instances) | `minimal`, `low`, `medium`, `high`                                                                                        |
 | `approval_policy`       | `per_call`                        | `per_call`, `permitted`, `all_calls`                                                                                      |
 | `approved_tools`        | `[]`                              | tool names approved for every session; a name the started agent does not offer stops the start ([safety](#safety-and-verification)) |
 | `sandbox_mode`          | `read_only`                       | `read_only`, `workspace_write`, `danger_full_access`                                                                      |
@@ -589,6 +574,15 @@ this build offers.
 | `home`                  | `$NANUS_HOME`, else `<config dir>/nanus` | the nanus home every `<nanus home>` above is in; must be absolute ([a home of its own](#a-home-of-its-own))        |
 | `credential_service`    | `nanus`                           | the service name credentials are filed under; lowercase letters, digits, `-`, `_`, `.`, else refused                      |
 | `config_version`        | the build's version               | the schema the file was written with; a newer one is refused, and a missing one is read as the pre-1.0 shape and migrated |
+| `providers.<name>.type` | required                          | `"openai-chat-completions"`                                                                                               |
+| `providers.<name>.base_url` | required                      | absolute `http://` or `https://` base URL (`/chat/completions` is appended)                                               |
+| `providers.<name>.model` | none                             | default model id for `<name>` when top-level `model` is absent                                                            |
+| `providers.<name>.models` | `[]`                            | up to 32 model ids offered for `Alt+P` and `/model`; `/model <any-id>` also accepts free-form ids                         |
+| `providers.<name>.max_tokens` | none                        | output token cap sent as `max_tokens`; overrides top-level `max_tokens` (omitted when neither is set)                     |
+| `providers.<name>.context_budget` | none                    | prompt budget in estimated tokens for legacy fitting; overrides top-level `context_budget`                                |
+| `providers.<name>.reasoning_effort` | none                  | `minimal`, `low`, `medium`, `high`; overrides top-level `reasoning_effort` (omitted when neither is set)                  |
+| `providers.<name>.stream_usage` | `true`                    | `true` sends `stream_options: { "include_usage": true }`; `false` omits `stream_options`                                  |
+| `providers.<name>.headers` | `{}`                           | up to 16 static non-secret HTTP headers (`name = "value"`); auth and transport-owned headers are refused                  |
 
 Environment variables:
 
@@ -601,6 +595,7 @@ Environment variables:
 | `OPENAI_API_KEY`                   | OpenAI credential, for the `api` plan. The `subscription` plan is authorized,                           |
 | not keyed: see `nanus auth login`. |
 | `INCEPTION_API_KEY`                | Inception Labs credential, for the `api` plan.                                                          |
+| `<NAME>_API_KEY`                   | Optional credential for a configured `[providers.<name>]` instance (non-alphanumeric characters become `_`, uppercased). |
 | `NANUS_CONFIG`                     | Override the configuration file path.                                                                   |
 | `NANUS_HOME`                       | Override the nanus home (sessions, file secrets, and the default socket and log paths), unless the configuration's `home` names one. |
 | `NANUS_TUI`                        | Override the path to the interface binary.                                                              |
@@ -736,10 +731,7 @@ supports:
   [the interface](tui.md#commands).
 - **The key list on screen** (`?`, or `/help`), scrolled from one table so a
   binding cannot be documented in one place and forgotten in another.
-- **Switching provider at runtime** (`/provider`): a chooser over the providers and plans the
-  agent offered, or a named one. A provider with no credential is answered with the question of
-  whether to store a key, and the key is filed by the agent, which owns the store. A change
-  rebuilds only the model adapter, so the conversation survives it.
+- **Switching provider at runtime** (`/provider`): a chooser over the providers and plans the agent offered, or a named one. A built-in provider with no credential is answered with the question of whether to store a key, and the key is filed by the agent, which owns the store; custom `openai-chat-completions` instances treat credentials as optional and switch directly without prompting. A change rebuilds only the model adapter, so the conversation survives it.
 - **The settings a key changes**: the approval state (`Shift+Tab`, in a dialog that
   says what each state grants), the model (`Alt+P` cycles, `/model` opens a selector,
   `/model <id>` names one), and the reasoning effort (`Alt+T` cycles the current

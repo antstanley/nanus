@@ -723,3 +723,157 @@ fn the_built_in_defaults_are_the_last_resort() {
     );
     assert!(config.model.is_none(), "an empty home names no model");
 }
+
+// ---------------------------------------------------------------------------
+// Custom provider instances (`[providers.<name>]`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn named_custom_provider_instances_parse_and_round_trip() {
+    use nanus_adapter_config::{CustomProviderKind, ReasoningEffort};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("providers.toml");
+    std::fs::write(
+        &path,
+        r#"
+provider = "ollama"
+
+[providers.ollama]
+type = "openai-chat-completions"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen3-coder"
+models = ["qwen3-coder", "deepseek-r1:32b"]
+stream_usage = false
+
+[providers.openrouter]
+type = "openai-chat-completions"
+base_url = "https://openrouter.ai/api/v1"
+model = "qwen/qwen3-coder"
+max_tokens = 16384
+context_budget = 128000
+reasoning_effort = "high"
+
+[providers.openrouter.headers]
+HTTP-Referer = "https://example.com"
+X-Title = "nanus"
+"#,
+    )
+    .expect("seed");
+
+    let loaded = NanusConfig::load(Some(&path)).expect("load");
+    assert_eq!(loaded.provider.as_deref(), Some("ollama"));
+    assert_eq!(loaded.providers.len(), 2);
+
+    let ollama = loaded.providers.get("ollama").expect("ollama");
+    assert_eq!(ollama.kind, CustomProviderKind::OpenAiChatCompletions);
+    assert_eq!(ollama.base_url, "http://127.0.0.1:11434/v1");
+    assert_eq!(ollama.model.as_deref(), Some("qwen3-coder"));
+    assert_eq!(ollama.models, vec!["qwen3-coder", "deepseek-r1:32b"]);
+    assert!(!ollama.stream_usage);
+    assert!(ollama.headers.is_empty());
+
+    let openrouter = loaded.providers.get("openrouter").expect("openrouter");
+    assert_eq!(openrouter.kind, CustomProviderKind::OpenAiChatCompletions);
+    assert!(openrouter.stream_usage, "stream_usage defaults to true");
+    assert_eq!(openrouter.max_tokens, Some(16_384));
+    assert_eq!(openrouter.context_budget, Some(128_000));
+    assert_eq!(openrouter.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(
+        openrouter.headers.get("HTTP-Referer").map(String::as_str),
+        Some("https://example.com")
+    );
+    assert_eq!(
+        openrouter.headers.get("X-Title").map(String::as_str),
+        Some("nanus")
+    );
+
+    let out = dir.path().join("roundtrip.toml");
+    loaded.save_to(&out).expect("save");
+    let saved_toml = std::fs::read_to_string(&out).expect("read saved");
+    assert!(
+        !saved_toml.contains("stream_usage = true"),
+        "default stream_usage = true is omitted on save:\n{saved_toml}"
+    );
+    let reloaded = NanusConfig::load(Some(&out)).expect("reload");
+    assert_eq!(reloaded, loaded);
+
+    let default_out = dir.path().join("default.toml");
+    NanusConfig::default()
+        .save_to(&default_out)
+        .expect("save default");
+    let default_toml = std::fs::read_to_string(&default_out).expect("read default");
+    assert!(
+        !default_toml.contains("[providers"),
+        "default config omits empty providers map:\n{default_toml}"
+    );
+}
+
+#[test]
+fn custom_provider_missing_or_unknown_type_or_base_url_is_refused() {
+    let cases = [
+        (
+            "missing type",
+            "[providers.ollama]\nbase_url = \"http://127.0.0.1:11434/v1\"\n",
+        ),
+        (
+            "unknown type",
+            "[providers.ollama]\ntype = \"responses\"\nbase_url = \"http://127.0.0.1:11434/v1\"\n",
+        ),
+        (
+            "missing base_url",
+            "[providers.ollama]\ntype = \"openai-chat-completions\"\n",
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (label, doc) in cases {
+        let path = dir.path().join(format!("{}.toml", label.replace(' ', "_")));
+        std::fs::write(&path, doc).expect("seed");
+        let err = NanusConfig::load(Some(&path)).expect_err("must fail deserialization");
+        assert!(
+            matches!(err, nanus_adapter_config::ConfigError::Invalid { .. }),
+            "{label} must fail with ConfigError::Invalid, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn custom_provider_ignores_api_key_and_redacts_header_values_in_debug() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("redact.toml");
+    std::fs::write(
+        &path,
+        r#"
+[providers.openrouter]
+type = "openai-chat-completions"
+base_url = "https://openrouter.ai/api/v1"
+api_key = "sk-should-be-ignored"
+
+[providers.openrouter.headers]
+X-Custom-Tag = "contains-secret-word-value"
+"#,
+    )
+    .expect("seed");
+    let config = NanusConfig::load(Some(&path)).expect("load");
+    let rendered = format!("{config:?}");
+    assert!(!rendered.contains("sk-should-be-ignored"), "{rendered}");
+    assert!(!rendered.contains("api_key"), "{rendered}");
+    assert!(
+        !rendered.contains("contains-secret-word-value"),
+        "header values must not appear in Debug: {rendered}"
+    );
+    assert!(
+        !rendered.to_lowercase().contains("secret"),
+        "Debug must never contain 'secret': {rendered}"
+    );
+    assert!(
+        rendered.contains("X-Custom-Tag"),
+        "header names stay visible for diagnostics: {rendered}"
+    );
+
+    let saved = dir.path().join("saved.toml");
+    config.save_to(&saved).expect("save");
+    let saved_toml = std::fs::read_to_string(&saved).expect("read saved");
+    assert!(!saved_toml.contains("sk-should-be-ignored"), "{saved_toml}");
+    assert!(!saved_toml.contains("api_key"), "{saved_toml}");
+}

@@ -400,6 +400,11 @@ pub struct ViewState {
     /// Empty for a source that cannot be switched — a recorded transcript has no agent to
     /// tell, and the key says so rather than offering a list nobody would honour.
     pub models: Vec<String>,
+    /// How many leading entries in [`ViewState::models`] were configured by the active provider
+    /// and must never be evicted when free-form `/model <id>` entries are added.
+    pub configured_models: usize,
+    /// Whether the active provider accepts arbitrary validated model ids via `/model <id>`.
+    pub allow_custom_models: bool,
     /// How hard the model is being asked to think, as the word the title bar draws.
     ///
     /// Drawn in the title bar beside the model, because both are the same kind of fact — what
@@ -766,6 +771,8 @@ struct StreamCuts {
 }
 
 impl Default for ViewState {
+    // Single struct literal initializing every field of `ViewState`.
+    #[allow(clippy::too_many_lines)]
     fn default() -> Self {
         Self {
             transcript: Transcript::new(),
@@ -800,6 +807,8 @@ impl Default for ViewState {
             detail: Detail::default(),
             model: None,
             models: Vec::new(),
+            configured_models: 0,
+            allow_custom_models: false,
             effort: None,
             label: None,
             theme: Theme::default(),

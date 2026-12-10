@@ -871,6 +871,12 @@ pub enum Frame {
         /// every model's image input unknown.
         #[serde(default)]
         model_inputs: Vec<ModelInputs>,
+        /// Whether the new provider accepts free-form `/model <id>` values beyond `models`.
+        ///
+        /// Defaulted on the way in and omitted when `false`, so built-in provider frames keep the
+        /// exact wire shape older peers expect.
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        allow_custom_models: bool,
     },
 
     /// A provider switch could not go ahead because no credential is configured.
@@ -1319,6 +1325,13 @@ impl Frame {
 /// chose and never saying so — so both are refused at the handshake rather than misread.
 pub const PROTOCOL_VERSION: u32 = 13;
 
+/// Maximum number of offered model entries retained in an agent's or client's model list when
+/// free-form `/model <id>` switching is active on a custom provider instance.
+///
+/// Configured models (capped at 32 plus the initial model) are never evicted; dynamically switched
+/// free-form ids beyond this bound evict the oldest dynamic entry.
+pub const MAX_OFFERED_MODELS: usize = 64;
+
 /// The version a handshake that carries none is read as.
 ///
 /// A serde default rather than [`PROTOCOL_VERSION`], deliberately: an agent too old to send
@@ -1390,6 +1403,20 @@ pub struct AgentInfo {
     /// offer a provider the agent refuses. Defaulted on the way in.
     #[serde(default)]
     pub providers: Vec<ProviderInfo>,
+    /// Whether the active provider accepts arbitrary validated model ids via [`Request::SetModel`].
+    ///
+    /// Defaulted on the way in and omitted when `false`, so built-in provider handshakes keep the
+    /// exact wire shape older peers expect.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub allow_custom_models: bool,
+    /// Number of leading entries in [`AgentInfo::models`] that come from configuration rather than
+    /// dynamic `/model <id>` switches, so a reconnecting client evicts from the same boundary as
+    /// the server.
+    ///
+    /// Defaulted on the way in and omitted when absent (including for built-in providers), so
+    /// older peers decode cleanly and built-in handshakes remain byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_models: Option<usize>,
     /// How many tools the agent exposes.
     pub tools: usize,
     /// The link protocol version the agent speaks.
@@ -1549,6 +1576,8 @@ mod tests {
                     refused: None,
                 }],
             }],
+            allow_custom_models: false,
+            configured_models: None,
             tools: 7,
             version: PROTOCOL_VERSION,
         }
@@ -1998,6 +2027,7 @@ mod tests {
                     model: "glm-5.3-flashx".to_owned(),
                     images: None,
                 }],
+                allow_custom_models: false,
             },
             Frame::ProviderChanged {
                 provider: "inception".to_owned(),
@@ -2008,6 +2038,7 @@ mod tests {
                     model: "mercury-3".to_owned(),
                     images: Some(false),
                 }],
+                allow_custom_models: false,
             },
             Frame::ProviderChanged {
                 provider: "deepseek".to_owned(),
@@ -2015,6 +2046,15 @@ mod tests {
                 models: Vec::new(),
                 model_efforts: Vec::new(),
                 model_inputs: Vec::new(),
+                allow_custom_models: false,
+            },
+            Frame::ProviderChanged {
+                provider: "ollama".to_owned(),
+                plan: "api".to_owned(),
+                models: vec!["qwen2.5-coder:32b".to_owned()],
+                model_efforts: Vec::new(),
+                model_inputs: Vec::new(),
+                allow_custom_models: true,
             },
             Frame::NoCredential {
                 provider: "zai".to_owned(),
@@ -2241,6 +2281,8 @@ mod tests {
                 provider: String::new(),
                 plan: String::new(),
                 providers: Vec::new(),
+                allow_custom_models: false,
+                configured_models: None,
                 tools: 7,
                 version: 0,
             }))
@@ -2345,12 +2387,48 @@ mod tests {
                 model: "mercury-3".to_owned(),
                 images: Some(false),
             }],
+            allow_custom_models: false,
         };
         let decoded = decode::<Frame>(&unknown_to_the_reader(&changed));
         assert!(
-            matches!(decoded, Ok(Frame::ProviderChanged { ref models, ref model_inputs, .. })
+            matches!(decoded, Ok(Frame::ProviderChanged { ref models, ref model_inputs, allow_custom_models: false, .. })
                 if model_inputs.is_empty() && models == &["mercury-3"]),
             "{decoded:?}"
+        );
+
+        // allow_custom_models == false and configured_models == None are omitted from serialized
+        // JSON; custom values round-trip; absent decodes as false / None.
+        let builtin_info_json = encode(&Frame::Ready(info())).expect("encode");
+        assert!(
+            !builtin_info_json.contains("allow_custom_models"),
+            "{builtin_info_json}"
+        );
+        assert!(
+            !builtin_info_json.contains("configured_models"),
+            "{builtin_info_json}"
+        );
+        let builtin_changed_json = encode(&changed).expect("encode");
+        assert!(
+            !builtin_changed_json.contains("allow_custom_models"),
+            "{builtin_changed_json}"
+        );
+        let custom_info = AgentInfo {
+            allow_custom_models: true,
+            configured_models: Some(2),
+            ..info()
+        };
+        let custom_info_json = encode(&Frame::Ready(custom_info.clone())).expect("encode");
+        assert!(
+            custom_info_json.contains(r#""allow_custom_models":true"#),
+            "{custom_info_json}"
+        );
+        assert!(
+            custom_info_json.contains(r#""configured_models":2"#),
+            "{custom_info_json}"
+        );
+        assert_eq!(
+            decode::<Frame>(&custom_info_json).expect("decode"),
+            Frame::Ready(custom_info)
         );
     }
 

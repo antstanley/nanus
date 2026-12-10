@@ -107,14 +107,7 @@ for an interface to watch, rather than one for "the interface we linked" and ano
   Concurrency is not parallelism, and there is no worker pool. A step's tool calls do run
   together — cooperatively, capped by `max_parallel_tools`, and interleaved at their await
   points — but a call that blocks the thread blocks all of them.
-- **Five providers, every plan they ship usable.** `deepseek`, `zai` (its API and a coding plan
-  with a key of its own), `anthropic`, `openai` (its API and a `ChatGPT` subscription
-  authorized over OAuth, which speaks the Responses API through an encoder of its own) and
-  `inception` (Mercury's OpenAI-compatible chat models, text-only) all run;
-  on the API plan, `gpt-5.6` and later models are sent to the Responses API too, chosen per request.
-  The subscription backend refuses an output ceiling, so none is sent there, and its plan starts on
-  `gpt-6.1-sol` at `high`. Opus/Sonnet 5.5 and Fable 5.1 request adaptive thinking; Opus/Sonnet 5.5
-  preserve signed blocks for unchanged-prefix replay.
+- **Five built-in providers, every plan they ship usable, plus named `openai-chat-completions` instances.** `deepseek`, `zai` (its API and a coding plan with a key of its own), `anthropic`, `openai` (its API and a `ChatGPT` subscription authorized over OAuth, which speaks the Responses API through an encoder of its own) and `inception` (Mercury's OpenAI-compatible chat models, text-only) all run; on the API plan, `gpt-5.6` and later models are sent to the Responses API too, chosen per request. The subscription backend refuses an output ceiling, so none is sent there, and its plan starts on `gpt-6.1-sol` at `high`. Opus/Sonnet 5.5 and Fable 5.1 request adaptive thinking; Opus/Sonnet 5.5 preserve signed blocks for unchanged-prefix replay. User-defined `[providers.<name>]` instances of type `openai-chat-completions` speak Chat Completions only, treat credentials as optional, omit `max_tokens` and `reasoning_effort` unless configured, support `stream_usage = false`, custom non-secret headers, and free-form `/model <id>`, and stay legacy-context-only with `Unknown` image/tool metadata and no managed-context support.
 - **Embedding is a separate build boundary.** The minimal runner uses caller-owned local
   adapters. Its native Windows/macOS matrix passed both minimally and with explicit
   provider dependencies; [tested revision and run](vision-evidence.md). Stock shell/link/service

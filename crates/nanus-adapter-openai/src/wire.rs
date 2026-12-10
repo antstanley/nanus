@@ -62,29 +62,42 @@ pub fn build_request(config: &OpenAiConfig, request: &ChatRequest) -> Value {
     body.insert("model".to_owned(), json!(request.model));
     body.insert("messages".to_owned(), encode_messages(&request.messages));
     body.insert("stream".to_owned(), json!(true));
-    // Usage arrives only when it is asked for, and both vendors tolerate the field
-    // alongside `stream: true`.
-    body.insert(
-        "stream_options".to_owned(),
-        json!({ "include_usage": true }),
-    );
+    // Usage arrives only when it is asked for, and compatible vendors may opt out when a server
+    // rejects `stream_options`.
+    if config.stream_usage() {
+        body.insert(
+            "stream_options".to_owned(),
+            json!({ "include_usage": true }),
+        );
+    }
     // The provider's ceiling, not the configured budget: a request above it is
     // refused rather than truncated, so sending it would fail every step.
     // The field's *name* is the vendor's too: OpenAI's reasoning models reject
-    // `max_tokens` and require `max_completion_tokens`.
-    body.insert(
-        config.vendor().output_token_field().to_owned(),
-        json!(
-            request
-                .max_tokens
-                .unwrap_or_else(|| config.effective_max_tokens_for(&request.model))
-        ),
-    );
+    // `max_tokens` and require `max_completion_tokens`. Generic compatible endpoints omit
+    // `max_tokens` unless explicitly configured.
+    if let Some(max_tokens) = request
+        .max_tokens
+        .or_else(|| config.wire_max_tokens_for(&request.model))
+    {
+        body.insert(
+            config.vendor().output_token_field().to_owned(),
+            json!(max_tokens),
+        );
+    }
 
-    let effort = request
-        .reasoning_effort
-        .unwrap_or_else(|| config.reasoning_effort());
-    insert_effort(&mut body, config.vendor(), effort);
+    if config.vendor() == Vendor::Compatible {
+        if let Some(effort) = request
+            .reasoning_effort
+            .or_else(|| config.configured_reasoning_effort())
+        {
+            insert_effort(&mut body, config.vendor(), effort);
+        }
+    } else {
+        let effort = request
+            .reasoning_effort
+            .unwrap_or_else(|| config.reasoning_effort());
+        insert_effort(&mut body, config.vendor(), effort);
+    }
 
     if let Some(temperature) = request.temperature.or_else(|| config.temperature()) {
         body.insert("temperature".to_owned(), json!(temperature));
@@ -152,7 +165,7 @@ pub fn append_text(content: &mut Value, tail: &str) {
 /// it is spelled by [`crate::inception::effort_spelling`].
 fn insert_effort(body: &mut Map<String, Value>, vendor: Vendor, effort: ReasoningEffort) {
     match vendor {
-        Vendor::OpenAi => {
+        Vendor::OpenAi | Vendor::Compatible => {
             body.insert(
                 "reasoning_effort".to_owned(),
                 json!(crate::effort_spelling(effort)),

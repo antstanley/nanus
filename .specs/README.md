@@ -1,6 +1,6 @@
 # Nanus change specifications
 
-**Status:** Draft · **Date:** 2026-10-05 · **Owner:** Ant Stanley · **Scope:** Repo-wide proposals
+**Status:** Draft · **Date:** 2026-12-10 · **Owner:** Ant Stanley · **Scope:** Repo-wide proposals
 
 Current behavior and architecture remain documented in [the documentation index](../docs/README.md). This directory holds requested change proposals, not a second canonical description of the implemented code.
 
@@ -32,6 +32,10 @@ Current behavior and architecture remain documented in [the documentation index]
 - [Library embedding, argument-aware policy and multimodal tool results](changes/2026-09-30-library_embedding_and_multimodal_results.md) — Proposed; supports an embedding host without Claude plugin support.
 
 - [read_video design review and verification](changes/2026-10-01-read_video_extension.review.md) — Independent semi-formal findings, fixes and successful recheck; records schema checks and repository gate results.
+
+## Merged change specs
+
+- [Generic OpenAI-compatible provider (`openai-chat-completions`)](changes/merged/2026-12-10-generic_openai_chat_completions_provider.md) — Merged 2026-12-10: implemented named `[providers.<name>]` instances (`type = "openai-chat-completions"`, `Vendor::Compatible`) across config, adapter, bundle, link, TUI, and CLI, applied canonical doc updates to `docs/features.md`, `docs/tui.md`, `docs/status.md`, `SAFETY.md`, and `AGENTS.md`, and verified all workspace quality gates.
 
 ## Research
 

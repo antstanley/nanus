@@ -443,6 +443,8 @@ mod tests {
             provider: String::new(),
             plan: String::new(),
             providers: Vec::new(),
+            allow_custom_models: false,
+            configured_models: None,
             tools: 0,
             version: PROTOCOL_VERSION,
         }))
@@ -497,6 +499,8 @@ mod tests {
                 provider: String::new(),
                 plan: String::new(),
                 providers: Vec::new(),
+                allow_custom_models: false,
+                configured_models: None,
                 tools: 0,
                 version: PROTOCOL_VERSION,
             }),
@@ -560,6 +564,8 @@ mod tests {
                 provider: String::new(),
                 plan: String::new(),
                 providers: Vec::new(),
+                allow_custom_models: false,
+                configured_models: None,
                 tools: 0,
                 version: PROTOCOL_VERSION,
             }),
@@ -611,6 +617,8 @@ mod tests {
             provider: String::new(),
             plan: String::new(),
             providers: Vec::new(),
+            allow_custom_models: false,
+            configured_models: None,
             tools: 0,
             version: PROTOCOL_VERSION.saturating_add(1),
         }))
@@ -646,6 +654,8 @@ mod tests {
             provider: String::new(),
             plan: String::new(),
             providers: Vec::new(),
+            allow_custom_models: false,
+            configured_models: None,
             tools: 0,
             version: PROTOCOL_VERSION.saturating_sub(1),
         }))
@@ -707,6 +717,8 @@ mod tests {
             provider: String::new(),
             plan: String::new(),
             providers: Vec::new(),
+            allow_custom_models: false,
+            configured_models: None,
             tools: 0,
             version: 9,
         }))
@@ -749,6 +761,8 @@ mod tests {
             provider: String::new(),
             plan: String::new(),
             providers: Vec::new(),
+            allow_custom_models: false,
+            configured_models: None,
             tools: 7,
             version: PROTOCOL_VERSION,
         };
