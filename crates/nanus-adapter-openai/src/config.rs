@@ -1016,7 +1016,11 @@ impl OpenAiConfig {
                 if !official || !Vendor::OpenAi.models().contains(&model) {
                     return nanus_ports::ModelCapabilities::default();
                 }
-                let profile = if matches!(self.resolve_protocol(model), Ok(Protocol::Responses)) {
+                // A profile says how an image would be priced; only a live run says the model
+                // reads one. A model with a candidate profile and no run stays Unknown.
+                let profile = if matches!(self.resolve_protocol(model), Ok(Protocol::Responses))
+                    && has_live_image_evidence(model)
+                {
                     nanus_ports::capabilities::ImageProfile::for_openai_model(model)
                 } else {
                     None
@@ -1267,6 +1271,24 @@ pub fn validate_extra_headers(headers: &[(String, String)]) -> Result<(), OpenAi
 #[must_use]
 pub const fn effort_spelling(effort: ReasoningEffort) -> &'static str {
     effort.as_str()
+}
+
+/// The `OpenAI` models whose image input passed a live run, on both official endpoints: the rows
+/// of `docs/vision-evidence.md`.
+///
+/// `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol` and `gpt-6.1-terra` have candidate profiles
+/// and no run, so they are not here. Adding one is the promotion, and it follows a pass of that
+/// model's test in `nanus-bundle/tests/live_vision.rs` on each endpoint.
+fn has_live_image_evidence(model: &str) -> bool {
+    matches!(
+        model,
+        "gpt-6-astra"
+            | "gpt-6.1-sol"
+            | "gpt-6-luna"
+            | "gpt-5.6-sol"
+            | "gpt-5.6-terra"
+            | "gpt-5.6-luna"
+    )
 }
 
 /// The effort steps `OpenAI`'s `gpt-5.6` family, `gpt-6.1-terra` and `gpt-6-luna` take:
@@ -1600,11 +1622,8 @@ mod tests {
     }
 
     #[test]
-    fn latest_openai_models_report_documented_limits_and_responses_image_support() {
+    fn latest_openai_models_report_documented_limits_and_no_image_support_without_a_live_run() {
         let openai = OpenAiConfig::new(Vendor::OpenAi, "gpt-6.3-astra", "key");
-        let mut chat = OpenAiConfig::new(Vendor::OpenAi, "gpt-6.3-astra", "key");
-        chat.set_protocol_preference(ProtocolPreference::Exact(Protocol::ChatCompletions))
-            .expect("exact chat");
         for model in [
             "gpt-6.3-astra",
             "gpt-6.2-astra",
@@ -1615,23 +1634,29 @@ mod tests {
             assert_eq!(caps.context_window_tokens, Some(1_050_000), "{model}");
             assert_eq!(caps.max_input_tokens, Some(922_000), "{model}");
             assert_eq!(caps.max_output_tokens, Some(128_000), "{model}");
+            // Each has a candidate profile, which prices an image and proves nothing about
+            // whether the model reads one.
+            assert!(
+                nanus_ports::capabilities::ImageProfile::for_openai_model(model).is_some(),
+                "{model}"
+            );
             assert_eq!(
                 caps.image_input,
-                nanus_ports::ImageInputSupport::Supported,
-                "{model}"
-            );
-            assert_eq!(
-                caps.require_image_profile(model).unwrap().model(),
-                model,
-                "{model}"
-            );
-            // Chat Completions inherits no Responses image support.
-            assert_eq!(
-                chat.capabilities(model).image_input,
                 nanus_ports::ImageInputSupport::Unknown,
                 "{model}"
             );
+            assert_eq!(caps.image_profile, None, "{model}");
         }
+        // The model that has its run keeps what the run earned.
+        let proven = openai.capabilities("gpt-6-astra");
+        assert_eq!(
+            proven.image_input,
+            nanus_ports::ImageInputSupport::Supported
+        );
+        assert_eq!(
+            proven.require_image_profile("gpt-6-astra").unwrap().model(),
+            "gpt-6-astra"
+        );
     }
 
     /// Each vendor's ceiling field is its own, and none accepts another's.

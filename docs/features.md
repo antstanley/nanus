@@ -318,6 +318,12 @@ models serve other endpoints or arrangements and are not offered as chat models.
   HTTP/3 immediately on `https://` with pre-dispatch fallback to HTTP/2 / HTTP/1.1), or
   `http3_only` (requires HTTP/3 over `https://` and never falls back). Redirects and cross-host
   `Alt-Svc` authorities are never followed.
+  QUIC does not go through an HTTP or SOCKS proxy, so `auto` never upgrades past one: an
+  advertisement is ignored while `HTTPS_PROXY` or `ALL_PROXY` (either case) is set, and when the
+  response that carried it did not come from the origin's own port. `http3` and `http3_only` are
+  an instruction and connect directly whatever the proxy settings say. A pooled HTTP/3 connection
+  nothing has used for 90 seconds is closed, and a request holds its connection open until its
+  response has been read.
 - **Exact wire selection for library hosts.** `OpenAiConfig::set_protocol_preference` accepts
   `Automatic` (the stock default) or `Exact(ChatCompletions | Responses)`. Exact selection overrides
   model routing and the fallback set by `set_protocol`; an incompatible z.ai, Inception or
@@ -399,9 +405,9 @@ models serve other endpoints or arrangements and are not offered as chat models.
   Explicit choices win and invalid choices refuse before HTTP. Direct text requests also check
   context/output and the 128-function limit without requiring a caller budget. Coding Plan, custom
   endpoints and unknown ids retain stock defaults/behavior and Unknown metadata. Text-only
-  GLM-5.3/5.2 image input is Unsupported; GLM-5.4 image input is Supported on the official API
-  endpoint (`zai-glm54-patch28-v1`) per vendor docs, while Coding Plan and Flash/FlashX images
-  remain Unknown.
+  GLM-5.3/5.2 image input is Unsupported; GLM-5.4 documents image input and has a candidate profile
+  (`zai-glm54-patch28-v1`), but no live run, so its images stay Unknown with Flash/FlashX and the
+  Coding Plan; see [vision evidence](vision-evidence.md).
   [Contract, fixtures and limits](../.specs/changes/2026-10-03-zai_api_admission.review.md).
 - **Exact Inception API admission.** Official Chat requests for `mercury-3`, `mercury-2.5` and
   `mercury-2` have local text-only limits and ordinary function-tool metadata. The service's own

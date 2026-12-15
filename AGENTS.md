@@ -231,7 +231,10 @@ Contract to preserve:
   configurable top-level or per `[providers.<name>]` instance. `auto` uses HTTP/1.1 or HTTP/2 and
   upgrades same-origin `https://` endpoints on `Alt-Svc: h3` with pre-dispatch fallback; `http3`
   prefers HTTP/3 immediately with pre-dispatch fallback; `http3_only` requires HTTP/3 over
-  `https://` exclusively. `nanus config` prints the resolved policy. See `docs/features.md`.
+  `https://` exclusively. `nanus config` prints the resolved policy. QUIC bypasses a proxy, so
+  `auto` ignores an advertisement while `HTTPS_PROXY`/`ALL_PROXY` is set or when the response did
+  not come from the origin's own port (`Http3Client::observe_alt_svc`); adapters record
+  `Alt-Svc` through that door, never through the cache directly. See `docs/features.md`.
 - `markdown` / `mermaid` — whether the interface renders the model's answers as markdown
   and draws `mermaid` fences as text diagrams. Both default to `true`. Only the model's
   *answer* is ever parsed: reasoning and tool output are drawn verbatim, so a diff cannot

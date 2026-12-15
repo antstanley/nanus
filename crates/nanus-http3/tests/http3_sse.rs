@@ -288,3 +288,93 @@ async fn alt_svc_clear_on_http3_response_evicts_cached_port() {
     assert_eq!(resp.alt_svc_values(), &["clear".to_string()]);
     assert_eq!(client.alt_svc_cache().h3_port(&origin), None);
 }
+
+/// Two requests that both find the pool empty each make a connection, and the second to finish
+/// connecting takes the pool's slot. The displaced connection still carries the first request's
+/// response, so it has to stay open until that response is read: dropping the pool's handle to
+/// it must not be what closes it.
+#[tokio::test]
+async fn concurrent_requests_on_a_cold_pool_both_read_their_whole_response() {
+    let slow = |tag: &str| {
+        ScriptedResponse::sse_chunks(vec![
+            ScriptedChunk::delayed(Duration::from_millis(150), format!("data: {tag}-1\n\n")),
+            ScriptedChunk::delayed(Duration::from_millis(150), format!("data: {tag}-2\n\n")),
+        ])
+    };
+    let server = TestH3Server::spawn(vec![slow("r"), slow("r")]).expect("spawn test h3 server");
+    let client = local_client(
+        &server,
+        HttpTimeouts::new(Duration::from_secs(5), Duration::from_secs(2)),
+    );
+    let url = server.url("/v1/chat/completions");
+
+    let read = |client: Http3Client, url: String| async move {
+        let response = client
+            .post_stream(&url, &[], "{}".to_string())
+            .await
+            .expect("request");
+        let (_status, mut body) = response.into_parts();
+        let mut collected = String::new();
+        while let Some(chunk) = body.next().await {
+            let bytes = chunk.expect("a displaced connection still delivers its response");
+            collected.push_str(std::str::from_utf8(&bytes).expect("utf8"));
+        }
+        collected
+    };
+    let (first, second) = tokio::join!(
+        read(client.clone(), url.clone()),
+        read(client.clone(), url.clone())
+    );
+    assert_eq!(first, "data: r-1\n\ndata: r-2\n\n");
+    assert_eq!(second, "data: r-1\n\ndata: r-2\n\n");
+}
+
+async fn read_all(client: &Http3Client, url: &str) -> Result<String, String> {
+    let response = client
+        .post_stream(url, &[], "{}".to_string())
+        .await
+        .map_err(|err| err.to_string())?;
+    let (_status, mut body) = response.into_parts();
+    let mut collected = String::new();
+    while let Some(chunk) = body.next().await {
+        collected.push_str(&String::from_utf8_lossy(&chunk?));
+    }
+    Ok(collected)
+}
+
+/// A pooled connection is pinged to keep it alive, so one nobody uses has to be closed by the
+/// client or it is held, and pinged, for as long as the process lives.
+#[tokio::test]
+async fn a_pooled_connection_is_reused_while_fresh_and_closed_once_idle() {
+    let reply = || ScriptedResponse::sse(vec!["data: ok\n\n".to_string()]);
+    let server = TestH3Server::spawn(vec![reply(), reply(), reply()]).expect("spawn");
+    let timeouts = HttpTimeouts::new(Duration::from_secs(5), Duration::from_secs(2));
+    let url = server.url("/v1/chat/completions");
+
+    // Within the idle timeout the second request rides the first one's connection.
+    let patient = local_client(&server, timeouts);
+    assert_eq!(
+        read_all(&patient, &url).await.as_deref(),
+        Ok("data: ok\n\n")
+    );
+    assert_eq!(
+        read_all(&patient, &url).await.as_deref(),
+        Ok("data: ok\n\n")
+    );
+    assert_eq!(server.accepted_connection_count(), 1);
+    drop(patient);
+
+    // Past it, the client closes the connection by itself, with no request to prompt it.
+    let brisk = local_client(&server, timeouts).with_pool_idle_timeout(Duration::from_millis(50));
+    assert_eq!(read_all(&brisk, &url).await.as_deref(), Ok("data: ok\n\n"));
+    assert_eq!(server.accepted_connection_count(), 2);
+    let mut waited = Duration::ZERO;
+    while server.open_connection_count() > 0 {
+        assert!(
+            waited < Duration::from_secs(5),
+            "the idle connection stayed open"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += Duration::from_millis(20);
+    }
+}

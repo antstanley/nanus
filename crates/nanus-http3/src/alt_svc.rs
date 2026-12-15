@@ -192,7 +192,12 @@ fn parse_single_h3_entry(entry: &str) -> EntryOutcome {
             continue;
         };
         if key.trim().eq_ignore_ascii_case("ma") {
+            // RFC 7838 §3: a parameter's value is a token or a quoted string.
             let val = raw_val.trim();
+            let val = val
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or(val);
             let Ok(secs) = val.parse::<u64>() else {
                 return EntryOutcome::Ignore;
             };
@@ -474,6 +479,15 @@ mod tests {
         assert_eq!(
             parse_alt_svc_h3(r#"h3=":443"; ma=0, h3=":8443"; ma=30"#),
             AltSvcDirective::SameOriginPort(8443)
+        );
+        // A quoted ma is the same lifetime as a bare one.
+        assert_eq!(
+            parse_alt_svc_h3(r#"h3=":443"; ma="60""#),
+            AltSvcDirective::SameOriginPort(443)
+        );
+        assert_eq!(
+            parse_alt_svc_h3(r#"h3=":443"; ma="0""#),
+            AltSvcDirective::Ignore
         );
         // Malformed ma value is rejected rather than silently cached.
         assert_eq!(

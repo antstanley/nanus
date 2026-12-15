@@ -51,6 +51,15 @@ for an interface to watch, rather than one for "the interface we linked" and ano
   case, so two four-frame reads in one step are refused by the 4 MiB request cap (the second is
   asked to retry), which is conservative by design. The analysis budget is per agent process and
   does not survive a restart. See [the evidence](vision-evidence.md#read_video).
+- **HTTP/3 has only been run against a local server, and one kind of proxy is not seen.** The
+  QUIC transport is tested end to end against an in-process HTTP/3 server; no provider has been
+  sent a request over it from this repository. `http_version = "auto"` will not upgrade past a
+  proxy the environment names, or one whose port differs from the origin's, which is how a system
+  proxy setting usually looks. A system-configured proxy that listens on the origin's own port
+  (443, normally) is not told apart from the origin, and an advertisement relayed through it
+  would take the next request directly to the provider. Seven newer models (Fable 5.2, Haiku 5.5,
+  GPT-6.3 Astra, GPT-6.2 Astra and Sol, GPT-6.1 Terra, GLM-5.4) have no live image run and refuse
+  pixels; see [the evidence](vision-evidence.md).
 - **Live tool calling is replayed from a captured trace.** `live_wire.rs` replays a real
   response recorded from `api.deepseek.com` — a `bash` call whose arguments arrived a few
   characters at a time — byte for byte, in `crates/nanus-bundle/tests/data/`. That is what

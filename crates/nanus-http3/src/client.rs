@@ -5,7 +5,8 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::task::Poll;
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::{Buf, Bytes};
 use futures::stream::{FuturesUnordered, StreamExt as _};
@@ -28,6 +29,18 @@ const MAX_CONNECT_ADDRS: usize = 8;
 
 /// Happy-Eyeballs stagger delay before launching the next resolved address concurrently.
 const CONNECT_STAGGER: Duration = Duration::from_millis(250);
+
+/// How long a pooled connection may sit unused before it is closed rather than reused.
+///
+/// The transport pings every pooled connection to keep a NAT binding alive through a long
+/// silence, so without this bound a connection nobody is using would be kept open, and pinged,
+/// for as long as the process lives. It is also what stops a request being written to a
+/// connection the far end forgot while the machine slept: the bound is measured on the wall
+/// clock, which keeps counting through a suspend where the monotonic clock does not.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The variables that route an `https://` request through a proxy, in either spelling.
+const PROXY_VARIABLES: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
 
 /// A boxed byte stream produced by an HTTP/3 response body.
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, String>> + 'static>>;
@@ -83,6 +96,57 @@ struct PooledConn {
     id: u64,
     quic: quinn::Connection,
     sender: H3SendRequest,
+    /// One reference is the pool's; every other is a request still using the connection.
+    in_use: Arc<()>,
+    /// When a request last took the connection, on the wall clock (see [`POOL_IDLE_TIMEOUT`]).
+    last_used: SystemTime,
+}
+
+impl PooledConn {
+    fn is_idle(&self) -> bool {
+        Arc::strong_count(&self.in_use) == 1
+    }
+
+    /// Whether nothing is using the connection and nothing has for `idle_timeout`.
+    fn is_expired(&self, now: SystemTime, idle_timeout: Duration) -> bool {
+        self.is_idle() && idle_expired(self.last_used, now, idle_timeout)
+    }
+
+    fn lease(&self) -> Lease {
+        Lease {
+            _sender: self.sender.clone(),
+            _in_use: Arc::clone(&self.in_use),
+        }
+    }
+}
+
+/// Keeps a connection open for the request that is using it.
+///
+/// `h3` closes a connection when its last `SendRequest` is dropped, whatever is still being read
+/// from it. The pool's copy is dropped whenever the entry is evicted or replaced, so a request
+/// holds a copy of its own until its response body has been read or abandoned.
+struct Lease {
+    _sender: H3SendRequest,
+    _in_use: Arc<()>,
+}
+
+/// Whether a connection last used at `last_used` has been unused for `idle_timeout` at `now`.
+///
+/// A clock that has gone backwards cannot say how long it has been, so it counts as expired:
+/// reconnecting costs a handshake, and reusing a dead connection costs the request.
+fn idle_expired(last_used: SystemTime, now: SystemTime, idle_timeout: Duration) -> bool {
+    now.duration_since(last_used)
+        .map_or(true, |unused| unused >= idle_timeout)
+}
+
+/// Whether the environment routes `https://` requests through a proxy.
+///
+/// QUIC does not go through an HTTP or SOCKS proxy, so an upgrade nobody asked for would take
+/// the request, and its credential, around the proxy the user configured.
+fn proxy_configured(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    PROXY_VARIABLES
+        .iter()
+        .any(|name| lookup(name).is_some_and(|value| !value.is_empty()))
 }
 
 #[derive(Default)]
@@ -96,6 +160,7 @@ struct PoolState {
 
 struct ClientInner {
     timeouts: HttpTimeouts,
+    pool_idle_timeout: Duration,
     root_certs_der: Vec<Vec<u8>>,
     resolve_overrides: HashMap<String, SocketAddr>,
     alt_svc: AltSvcCache,
@@ -130,6 +195,7 @@ impl Http3Client {
         Self {
             inner: Arc::new(ClientInner {
                 timeouts,
+                pool_idle_timeout: POOL_IDLE_TIMEOUT,
                 root_certs_der: Vec::new(),
                 resolve_overrides: HashMap::new(),
                 alt_svc: AltSvcCache::new(),
@@ -145,6 +211,7 @@ impl Http3Client {
         Self {
             inner: Arc::new(ClientInner {
                 timeouts: self.inner.timeouts,
+                pool_idle_timeout: self.inner.pool_idle_timeout,
                 root_certs_der: certs_der,
                 resolve_overrides: self.inner.resolve_overrides.clone(),
                 alt_svc: self.inner.alt_svc.clone(),
@@ -164,12 +231,64 @@ impl Http3Client {
         Self {
             inner: Arc::new(ClientInner {
                 timeouts: self.inner.timeouts,
+                pool_idle_timeout: self.inner.pool_idle_timeout,
                 root_certs_der: self.inner.root_certs_der.clone(),
                 resolve_overrides: overrides,
                 alt_svc: self.inner.alt_svc.clone(),
                 pool: Mutex::new(PoolState::default()),
             }),
         }
+    }
+
+    /// Sets how long a pooled connection may sit unused before it is closed rather than reused
+    /// (90 seconds unless chosen).
+    #[must_use]
+    pub fn with_pool_idle_timeout(self, idle_timeout: Duration) -> Self {
+        Self {
+            inner: Arc::new(ClientInner {
+                timeouts: self.inner.timeouts,
+                pool_idle_timeout: idle_timeout,
+                root_certs_der: self.inner.root_certs_der.clone(),
+                resolve_overrides: self.inner.resolve_overrides.clone(),
+                alt_svc: self.inner.alt_svc.clone(),
+                pool: Mutex::new(PoolState::default()),
+            }),
+        }
+    }
+
+    /// Records the `Alt-Svc` values of a response that arrived over HTTP/1.1 or HTTP/2, when
+    /// the connection that carried it went to the origin itself.
+    ///
+    /// An advertisement is what later upgrades a request to QUIC, and QUIC does not go through
+    /// a proxy. So one is ignored when the environment names a proxy, and when the response's
+    /// peer is not on the origin's port — which is what a proxy the environment does not name
+    /// (a system setting) looks like from here. An unknown peer is not shown to be the origin
+    /// either. A proxy listening on the origin's own port is not told apart; `docs/status.md`
+    /// says so.
+    pub fn observe_alt_svc<'a>(
+        &self,
+        url: &str,
+        peer: Option<SocketAddr>,
+        header_values: impl IntoIterator<Item = &'a str>,
+    ) {
+        let proxied = proxy_configured(|name| std::env::var_os(name));
+        self.observe_alt_svc_with(url, peer, header_values, proxied);
+    }
+
+    fn observe_alt_svc_with<'a>(
+        &self,
+        url: &str,
+        peer: Option<SocketAddr>,
+        header_values: impl IntoIterator<Item = &'a str>,
+        proxied: bool,
+    ) {
+        let Some(origin) = Origin::from_https_url(url) else {
+            return;
+        };
+        if proxied || peer.is_none_or(|addr| addr.port() != origin.port()) {
+            return;
+        }
+        self.inner.alt_svc.observe(&origin, header_values);
     }
 
     /// Returns the shared same-origin `Alt-Svc` cache attached to this client.
@@ -179,9 +298,22 @@ impl Http3Client {
     }
 
     /// Computes how `url` should be dispatched under `version`.
+    ///
+    /// `Auto` never plans HTTP/3 while the environment names a proxy: the upgrade is this
+    /// client's own idea, and it would leave the proxy out. `Http3` and `Http3Only` are the
+    /// user's instruction and are followed as written.
     #[must_use]
     pub fn plan(&self, version: HttpVersion, url: &str) -> DispatchPlan {
+        self.plan_with(
+            version,
+            url,
+            proxy_configured(|name| std::env::var_os(name)),
+        )
+    }
+
+    fn plan_with(&self, version: HttpVersion, url: &str, proxied: bool) -> DispatchPlan {
         match version {
+            HttpVersion::Auto if proxied => DispatchPlan::Classic,
             HttpVersion::Http3Only => DispatchPlan::Http3Only,
             HttpVersion::Http3 => match Origin::from_https_url(url) {
                 Some(origin) if !self.inner.alt_svc.is_failed(&origin) => {
@@ -226,7 +358,7 @@ impl Http3Client {
         let request = build_post_request(parsed_url.as_str(), headers)?;
         let connect_port = target_port.unwrap_or_else(|| origin.port());
 
-        let mut req_stream = self
+        let (mut req_stream, lease) = self
             .open_request_stream(&origin, connect_port, request)
             .await?;
 
@@ -245,7 +377,7 @@ impl Http3Client {
             self.inner.alt_svc.observe(&origin, refs);
         }
 
-        let body_stream = response_body_stream(req_stream, idle);
+        let body_stream = response_body_stream(req_stream, lease, idle);
         Ok(Http3Response {
             status,
             alt_svc,
@@ -258,17 +390,17 @@ impl Http3Client {
         origin: &Origin,
         connect_port: u16,
         request: http::Request<()>,
-    ) -> Result<H3RequestStream, Http3Error> {
+    ) -> Result<(H3RequestStream, Lease), Http3Error> {
         let pool_key = (origin.bare_host().to_string(), connect_port);
 
-        if let Some((conn_id, mut pooled)) = self.get_pooled(&pool_key).await {
+        if let Some((conn_id, mut pooled, lease)) = self.get_pooled(&pool_key).await {
             match tokio::time::timeout(
                 self.inner.timeouts.connect(),
                 pooled.send_request(request.clone()),
             )
             .await
             {
-                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Ok(stream)) => return Ok((stream, lease)),
                 Ok(Err(err)) if is_retryable_pooled_open_error(&err) => {
                     self.evict_pooled_if(&pool_key, conn_id).await;
                 }
@@ -285,7 +417,7 @@ impl Http3Client {
         }
 
         let (quic, mut fresh, driver) = self.connect_h3(origin, connect_port).await?;
-        let conn_id = self.put_pooled(pool_key.clone(), quic, fresh.clone()).await;
+        let (conn_id, lease) = self.put_pooled(pool_key.clone(), quic, fresh.clone()).await;
         spawn_driver(
             Arc::downgrade(&self.inner),
             pool_key.clone(),
@@ -294,7 +426,7 @@ impl Http3Client {
         );
 
         match tokio::time::timeout(self.inner.timeouts.idle(), fresh.send_request(request)).await {
-            Ok(Ok(stream)) => Ok(stream),
+            Ok(Ok(stream)) => Ok((stream, lease)),
             Ok(Err(err)) => {
                 self.evict_pooled_if(&pool_key, conn_id).await;
                 Err(Http3Error::Protocol(format!(
@@ -308,20 +440,43 @@ impl Http3Client {
         }
     }
 
-    async fn get_pooled(&self, key: &(String, u16)) -> Option<(u64, H3SendRequest)> {
+    fn upgrade(inner: &Weak<ClientInner>) -> Option<Self> {
+        inner.upgrade().map(|inner| Self { inner })
+    }
+
+    async fn get_pooled(&self, key: &(String, u16)) -> Option<(u64, H3SendRequest, Lease)> {
+        let now = SystemTime::now();
+        let idle_timeout = self.inner.pool_idle_timeout;
         let mut guard = self.inner.pool.lock().await;
-        let is_closed = guard
-            .connections
-            .get(key)
-            .is_some_and(|entry| entry.quic.close_reason().is_some());
-        if is_closed {
+        let is_unusable = guard.connections.get(key).is_some_and(|entry| {
+            entry.quic.close_reason().is_some() || entry.is_expired(now, idle_timeout)
+        });
+        if is_unusable {
             guard.connections.remove(key);
             return None;
         }
-        guard
+        guard.connections.get_mut(key).map(|entry| {
+            entry.last_used = now;
+            (entry.id, entry.sender.clone(), entry.lease())
+        })
+    }
+
+    /// Closes the pooled connection `id` if nothing is using it and nothing has for the pool's
+    /// idle timeout. Returns whether the driver that asked should keep asking.
+    async fn reap_if_idle(&self, key: &(String, u16), id: u64) -> bool {
+        let now = SystemTime::now();
+        let idle_timeout = self.inner.pool_idle_timeout;
+        let mut guard = self.inner.pool.lock().await;
+        let expired = guard
             .connections
             .get(key)
-            .map(|entry| (entry.id, entry.sender.clone()))
+            .filter(|entry| entry.id == id)
+            .map(|entry| entry.is_expired(now, idle_timeout));
+        if expired == Some(true) {
+            guard.connections.remove(key);
+        }
+        drop(guard);
+        expired == Some(false)
     }
 
     async fn evict_pooled_if(&self, key: &(String, u16), id: u64) {
@@ -340,7 +495,7 @@ impl Http3Client {
         key: (String, u16),
         quic: quinn::Connection,
         sender: H3SendRequest,
-    ) -> u64 {
+    ) -> (u64, Lease) {
         let mut guard = self.inner.pool.lock().await;
         guard
             .connections
@@ -357,10 +512,17 @@ impl Http3Client {
         }
         let id = guard.next_id;
         guard.next_id = guard.next_id.wrapping_add(1);
-        guard
-            .connections
-            .insert(key, PooledConn { id, quic, sender });
-        id
+        let entry = PooledConn {
+            id,
+            quic,
+            sender,
+            in_use: Arc::new(()),
+            last_used: SystemTime::now(),
+        };
+        let lease = entry.lease();
+        guard.connections.insert(key, entry);
+        drop(guard);
+        (id, lease)
     }
 
     async fn connect_h3(
@@ -539,17 +701,37 @@ fn spawn_driver(
     mut driver: H3Driver,
 ) {
     tokio::spawn(async move {
-        let err = futures::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        tracing::debug!("http/3 connection driver closed: {err}");
-        if let Some(client) = inner.upgrade() {
-            let mut guard = client.pool.lock().await;
-            if guard
-                .connections
-                .get(&pool_key)
-                .is_some_and(|entry| entry.id == conn_id)
-            {
-                guard.connections.remove(&pool_key);
+        let period = inner
+            .upgrade()
+            .map_or(POOL_IDLE_TIMEOUT, |client| client.pool_idle_timeout);
+        let mut reaper = tokio::time::interval(period);
+        let mut reaping = true;
+        loop {
+            // `None` is the reaper's tick; `Some` is the connection ending.
+            let closed = futures::future::poll_fn(|cx| {
+                if let Poll::Ready(err) = driver.poll_close(cx) {
+                    return Poll::Ready(Some(err));
+                }
+                if reaping && reaper.poll_tick(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await;
+            let client = Http3Client::upgrade(&inner);
+            if let Some(err) = closed {
+                tracing::debug!("http/3 connection driver closed: {err}");
+                if let Some(client) = client {
+                    client.evict_pooled_if(&pool_key, conn_id).await;
+                }
+                return;
             }
+            // Once the pool no longer holds this connection, the requests still on it are all
+            // that keeps it open, and there is nothing left for the reaper to decide.
+            reaping = match client {
+                Some(client) => client.reap_if_idle(&pool_key, conn_id).await,
+                None => false,
+            };
         }
     });
 }
@@ -679,11 +861,16 @@ fn extract_alt_svc(headers: &http::HeaderMap) -> Vec<String> {
         .collect()
 }
 
-fn response_body_stream(req_stream: H3RequestStream, idle_timeout: Duration) -> ByteStream {
+fn response_body_stream(
+    req_stream: H3RequestStream,
+    lease: Lease,
+    idle_timeout: Duration,
+) -> ByteStream {
+    // The lease is dropped with the request stream: when the body ends, fails, or is abandoned.
     Box::pin(stream::unfold(
-        (Some(req_stream), idle_timeout),
+        (Some((req_stream, lease)), idle_timeout),
         |(slot, idle)| async move {
-            let mut stream = slot?;
+            let (mut stream, lease) = slot?;
             match tokio::time::timeout(idle, stream.recv_data()).await {
                 Err(_) => {
                     // Dropping `stream` releases the underlying `quinn::RecvStream`, which
@@ -701,7 +888,7 @@ fn response_body_stream(req_stream: H3RequestStream, idle_timeout: Duration) -> 
                 }
                 Ok(Ok(Some(mut chunk))) => {
                     let bytes = chunk.copy_to_bytes(chunk.remaining());
-                    Some((Ok(bytes), (Some(stream), idle)))
+                    Some((Ok(bytes), (Some((stream, lease)), idle)))
                 }
                 Ok(Ok(None)) => None,
             }
@@ -759,6 +946,74 @@ mod tests {
             .map(|n| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, n)), 443))
             .collect();
         assert_eq!(interleave_addrs(many).len(), MAX_CONNECT_ADDRS);
+    }
+
+    const ADVERTISED: &str = r#"h3=":8443"; ma=3600"#;
+    const URL: &str = "https://api.example.com/v1/chat";
+
+    fn peer(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    }
+
+    #[test]
+    fn a_proxy_is_named_by_either_spelling_and_not_by_an_empty_or_unrelated_variable() {
+        let only = |name: &'static str, value: &'static str| {
+            move |asked: &str| (asked == name).then(|| std::ffi::OsString::from(value))
+        };
+        for name in PROXY_VARIABLES {
+            assert!(proxy_configured(only(name, "http://proxy:3128")), "{name}");
+            assert!(!proxy_configured(only(name, "")), "an empty {name}");
+        }
+        assert!(!proxy_configured(only("HTTP_PROXY", "http://proxy:3128")));
+        assert!(!proxy_configured(|_| None));
+    }
+
+    #[test]
+    fn auto_does_not_upgrade_past_a_proxy_and_an_explicit_policy_is_followed() {
+        let client = Http3Client::new(HttpTimeouts::default());
+        client.observe_alt_svc_with(URL, Some(peer(443)), [ADVERTISED], false);
+        let upgraded = DispatchPlan::Http3WithFallback {
+            target_port: Some(8443),
+        };
+        assert_eq!(client.plan_with(HttpVersion::Auto, URL, false), upgraded);
+        assert_eq!(
+            client.plan_with(HttpVersion::Auto, URL, true),
+            DispatchPlan::Classic
+        );
+        assert_eq!(client.plan_with(HttpVersion::Http3, URL, true), upgraded);
+        assert_eq!(
+            client.plan_with(HttpVersion::Http3Only, URL, true),
+            DispatchPlan::Http3Only
+        );
+    }
+
+    #[test]
+    fn an_advertisement_counts_only_from_a_connection_to_the_origin_itself() {
+        let planned = |peer: Option<SocketAddr>, proxied: bool| {
+            let client = Http3Client::new(HttpTimeouts::default());
+            client.observe_alt_svc_with(URL, peer, [ADVERTISED], proxied);
+            client.plan_with(HttpVersion::Auto, URL, false)
+        };
+        assert_eq!(
+            planned(Some(peer(443)), false),
+            DispatchPlan::Http3WithFallback {
+                target_port: Some(8443)
+            }
+        );
+        // A proxy's port, an unknown peer, and a proxy the environment names.
+        assert_eq!(planned(Some(peer(3128)), false), DispatchPlan::Classic);
+        assert_eq!(planned(None, false), DispatchPlan::Classic);
+        assert_eq!(planned(Some(peer(443)), true), DispatchPlan::Classic);
+    }
+
+    #[test]
+    fn a_connection_expires_after_the_idle_timeout_or_when_the_clock_went_backwards() {
+        let timeout = Duration::from_secs(90);
+        let used = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        assert!(!idle_expired(used, used, timeout));
+        assert!(!idle_expired(used, used + Duration::from_secs(89), timeout));
+        assert!(idle_expired(used, used + Duration::from_secs(90), timeout));
+        assert!(idle_expired(used, used - Duration::from_secs(1), timeout));
     }
 
     #[test]

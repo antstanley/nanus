@@ -370,12 +370,9 @@ impl AnthropicConfig {
                 "claude-sonnet-5-5" => {
                     Some(nanus_ports::capabilities::ImageProfile::AnthropicSonnet55HighPatch28V1)
                 }
-                "claude-fable-5-2" => {
-                    Some(nanus_ports::capabilities::ImageProfile::AnthropicFable52HighPatch28V1)
-                }
-                "claude-haiku-5-5" => {
-                    Some(nanus_ports::capabilities::ImageProfile::AnthropicHaiku55HighPatch28V1)
-                }
+                // Pixel acceptance is per exact model and needs the live evidence in
+                // `docs/vision-evidence.md`. Fable 5.2 and Haiku 5.5 have candidate profiles
+                // and no run, and Fable 5.1 has neither, so all three stay Unknown.
                 _ => None,
             };
             let image_input = if image_profile.is_some() {
@@ -554,10 +551,10 @@ mod tests {
             let caps = config.capabilities(model);
             assert_eq!(caps.context_window_tokens, Some(1_000_000));
             assert_eq!(caps.max_output_tokens, Some(128_000));
-            let expected_image = if model == "claude-fable-5-1" {
-                nanus_ports::ImageInputSupport::Unknown
-            } else {
+            let expected_image = if matches!(model, "claude-opus-5-5" | "claude-sonnet-5-5") {
                 nanus_ports::ImageInputSupport::Supported
+            } else {
+                nanus_ports::ImageInputSupport::Unknown
             };
             assert_eq!(caps.image_input, expected_image, "{model}");
         }

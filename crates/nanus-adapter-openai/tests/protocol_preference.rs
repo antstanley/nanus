@@ -124,13 +124,26 @@ fn capability_evidence_belongs_to_the_selected_wire_and_endpoint() {
         let adapter = OpenAiLlm::new(config).expect("adapter");
         for model in Vendor::OpenAi.models() {
             let caps = adapter.capabilities(model);
+            assert!(caps.max_output_tokens.is_some());
+            // Offered, with a candidate profile, and no live run on either endpoint.
+            if matches!(
+                *model,
+                "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra"
+            ) {
+                assert_eq!(
+                    caps.image_input,
+                    ImageInputSupport::Unknown,
+                    "{endpoint} {model}"
+                );
+                assert_eq!(caps.image_profile, None, "{endpoint} {model}");
+                continue;
+            }
             assert_eq!(
                 caps.image_input,
                 ImageInputSupport::Supported,
                 "{endpoint} {model}"
             );
             assert_eq!(caps.require_image_profile(model).unwrap().model(), *model);
-            assert!(caps.max_output_tokens.is_some());
         }
         assert_eq!(
             adapter.capabilities("gpt-6.9-future"),

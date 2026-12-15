@@ -170,6 +170,27 @@ impl TestH3Server {
         }
     }
 
+    /// How many QUIC connections are open: accepted, and not ended by either side.
+    #[must_use]
+    pub fn open_connection_count(&self) -> usize {
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|conn| conn.close_reason().is_none())
+            .count()
+    }
+
+    /// How many QUIC connections have been accepted since the server started or last closed
+    /// its connections.
+    #[must_use]
+    pub fn accepted_connection_count(&self) -> usize {
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     /// The bound loopback socket address (`127.0.0.1:<port>`).
     #[must_use]
     pub const fn addr(&self) -> SocketAddr {

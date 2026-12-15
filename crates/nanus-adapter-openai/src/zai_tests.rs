@@ -60,20 +60,14 @@ fn each_exact_api_model_has_independent_text_tools_and_effort_metadata() {
         assert_eq!(caps.context_window_tokens, Some(1_000_000));
         assert_eq!(caps.max_input_tokens, Some(1_000_000));
         assert_eq!(caps.max_output_tokens, Some(131_072));
-        assert_eq!(
-            caps.image_profile,
-            if model == "glm-5.4" {
-                Some(nanus_ports::ImageProfile::ZaiGlm54Patch28V1)
-            } else {
-                None
-            }
-        );
+        // GLM-5.4 documents image input, which is not a live run: it is Unknown with the rest.
+        assert_eq!(caps.image_profile, None);
         assert_eq!(
             caps.image_input,
-            match model {
-                "glm-5.4" => ImageInputSupport::Supported,
-                "glm-5.3" | "glm-5.2" => ImageInputSupport::Unsupported,
-                _ => ImageInputSupport::Unknown,
+            if matches!(model, "glm-5.3" | "glm-5.2") {
+                ImageInputSupport::Unsupported
+            } else {
+                ImageInputSupport::Unknown
             }
         );
         assert_eq!(

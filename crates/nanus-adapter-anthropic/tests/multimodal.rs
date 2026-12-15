@@ -77,12 +77,21 @@ fn decoded(encoded: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn exact_anthropic_profiles_encode_ordered_pixels_nested_under_original_calls_after_reload() {
-    for model in [
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-fable-5-2",
-        "claude-haiku-5-5",
-    ] {
+    // Fable 5.2 and Haiku 5.5 have candidate profiles and no live run, so they are not promoted.
+    for model in ["claude-fable-5-2", "claude-haiku-5-5", "claude-fable-5-1"] {
+        let unproven = nanus_adapter_anthropic::AnthropicLlm::new(
+            nanus_adapter_anthropic::AnthropicConfig::new(model, "fixture-key"),
+        )
+        .unwrap()
+        .capabilities(model);
+        assert_eq!(
+            unproven.image_input,
+            nanus_ports::ImageInputSupport::Unknown,
+            "{model}"
+        );
+        assert!(unproven.require_image_profile(model).is_err(), "{model}");
+    }
+    for model in ["claude-opus-5-5", "claude-sonnet-5-5"] {
         let adapter = nanus_adapter_anthropic::AnthropicLlm::new(
             nanus_adapter_anthropic::AnthropicConfig::new(model, "fixture-key"),
         )

@@ -647,18 +647,18 @@ async fn dispatch_classic(
     }
     match sent.send().await {
         Ok(response) => {
-            if transport.http_version == nanus_ports::HttpVersion::Auto
-                && let Some(origin) = nanus_http3::Origin::from_https_url(&transport.endpoint)
-            {
-                let values: Vec<&str> = response
-                    .headers()
-                    .get_all("alt-svc")
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .collect();
-                if !values.is_empty() {
-                    transport.h3_client.alt_svc_cache().observe(&origin, values);
-                }
+            if transport.http_version == nanus_ports::HttpVersion::Auto {
+                // The peer goes with the advertisement: one that came through a proxy is not
+                // an invitation to go around it.
+                transport.h3_client.observe_alt_svc(
+                    &transport.endpoint,
+                    response.remote_addr(),
+                    response
+                        .headers()
+                        .get_all("alt-svc")
+                        .iter()
+                        .filter_map(|value| value.to_str().ok()),
+                );
             }
             Ok(response::HttpResponse::from_reqwest(
                 response,

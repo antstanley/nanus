@@ -10,13 +10,13 @@
 //! The advertised 1M context is conservatively interpreted as decimal 1,000,000;
 //! the API reference states the exact output ceiling as 131,072. GLM-5.4 uses forced thinking
 //! (`low`/`high`/`max`, defaulting to `max`) and documents native multimodal image input on
-//! `/api/paas/v4/chat/completions`, so its image support is marked `Supported` with
-//! [`ImageProfile::ZaiGlm54Patch28V1`] on the official API endpoint while Coding Plan and
-//! gateways inherit no image support.
+//! `/api/paas/v4/chat/completions`. That is documentation, not a live run, so its image support
+//! stays `Unknown` on every endpoint; `ImageProfile::ZaiGlm54Patch28V1` is the candidate profile
+//! a run would promote.
 
 use nanus_ports::{
-    ChatRequest, ImageInputSupport, ImageProfile, LlmError, LlmResult, ModelCapabilities,
-    ReasoningEffort, ToolCallSupport,
+    ChatRequest, ImageInputSupport, LlmError, LlmResult, ModelCapabilities, ReasoningEffort,
+    ToolCallSupport,
 };
 
 use crate::{OpenAiConfig, Protocol, Vendor, ZAI_BASE_URL, ZAI_CODING_BASE_URL};
@@ -103,17 +103,16 @@ pub fn capabilities(config: &OpenAiConfig, model: &str) -> ModelCapabilities {
     if !known_api(config, model) {
         return ModelCapabilities::default();
     }
-    let (image_input, image_profile) = match model {
-        "glm-5.4" => (
-            ImageInputSupport::Supported,
-            Some(ImageProfile::ZaiGlm54Patch28V1),
-        ),
-        "glm-5.3" | "glm-5.2" => (ImageInputSupport::Unsupported, None),
-        _ => (ImageInputSupport::Unknown, None),
-    };
     ModelCapabilities {
-        image_input,
-        image_profile,
+        // GLM-5.4 documents image input and has a candidate profile
+        // (`ImageProfile::ZaiGlm54Patch28V1`), but no live run, so it is Unknown like the
+        // flash models: documentation is not the evidence `docs/vision-evidence.md` asks for.
+        image_input: if matches!(model, "glm-5.3" | "glm-5.2") {
+            ImageInputSupport::Unsupported
+        } else {
+            ImageInputSupport::Unknown
+        },
+        image_profile: None,
         context_window_tokens: Some(CONTEXT_TOKENS),
         max_input_tokens: Some(CONTEXT_TOKENS),
         max_output_tokens: Some(OUTPUT_TOKENS),
