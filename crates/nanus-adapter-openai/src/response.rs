@@ -3,36 +3,61 @@ use std::borrow::Cow;
 
 use crate::{Decoder, EventStream, OpenAiError};
 use futures::StreamExt as _;
+use nanus_http3::{ByteStream, Http3Response};
 use nanus_ports::{LlmEvent, LlmResult, ResponseFrames, ResponseLimits};
 
 const BODY_SNIPPET_MAX: usize = 2_000;
+const UNBOUNDED_ERROR_BODY_MAX: usize = 64 * 1024;
 
 #[cfg(test)]
 #[path = "response_replay_tests.rs"]
 mod replay_tests;
 
+/// Transport-neutral HTTP response head and byte stream (HTTP/1.1, HTTP/2, or HTTP/3).
+pub struct HttpResponse {
+    status: u16,
+    body: ByteStream,
+}
+
+impl HttpResponse {
+    /// Adapts a `reqwest::Response` into a transport-neutral [`HttpResponse`].
+    pub fn from_reqwest(response: reqwest::Response, host: String) -> Self {
+        let status = response.status().as_u16();
+        let body = Box::pin(response.bytes_stream().map(move |item| {
+            item.map_err(|error| OpenAiError::transport(&error, &host).to_string())
+        }));
+        Self { status, body }
+    }
+
+    /// Adapts a [`Http3Response`] into a transport-neutral [`HttpResponse`].
+    pub fn from_http3(response: Http3Response, host: String) -> Self {
+        let (status, stream) = response.into_parts();
+        let body = Box::pin(stream.map(move |item| {
+            item.map_err(|message| OpenAiError::transport_message(message, &host).to_string())
+        }));
+        Self { status, body }
+    }
+}
+
 /// Decodes an HTTP body with the caller-selected policy.
 pub fn decode(
-    response: reqwest::Response,
-    host: String,
+    response: HttpResponse,
     provider: Cow<'static, str>,
     mut accumulator: Decoder,
     limits: Option<ResponseLimits>,
 ) -> EventStream {
-    let status = response.status();
-    if !status.is_success() {
-        let stream = futures::stream::once(error_body(response, limits)).map(move |body| {
+    let status = response.status;
+    if !(200..300).contains(&status) {
+        let stream = futures::stream::once(error_body(response.body, limits)).map(move |body| {
             LlmEvent::Error(match body {
-                Ok(body) => {
-                    OpenAiError::status_named(provider.clone(), status.as_u16(), body).to_string()
-                }
+                Ok(body) => OpenAiError::status_named(provider.clone(), status, body).to_string(),
                 Err(error) => error.to_string(),
             })
         });
         return Box::pin(stream);
     }
     accumulator.set_response_limits(limits);
-    let mut bytes = Some(response.bytes_stream());
+    let mut bytes = Some(response.body);
     let mut decoder = ResponseFrames::new(limits);
     Box::pin(futures::stream::poll_fn(move |cx| {
         loop {
@@ -57,8 +82,8 @@ pub fn decode(
                         bytes = None;
                     }
                 }
-                core::task::Poll::Ready(Some(Err(error))) => {
-                    accumulator.fail(OpenAiError::transport(&error, &host).to_string());
+                core::task::Poll::Ready(Some(Err(message))) => {
+                    accumulator.fail(message);
                     bytes = None;
                 }
                 core::task::Poll::Ready(None) => {
@@ -105,18 +130,33 @@ fn finish(accumulator: &mut Decoder, terminal: bool, limits: Option<ResponseLimi
     }
 }
 
-async fn error_body(
-    response: reqwest::Response,
-    limits: Option<ResponseLimits>,
-) -> LlmResult<String> {
+async fn error_body(mut source: ByteStream, limits: Option<ResponseLimits>) -> LlmResult<String> {
     let Some(limits) = limits else {
-        let text = response
-            .text()
-            .await
-            .unwrap_or_else(|error| format!("<{error}>"));
+        let mut body = Vec::new();
+        while let Some(chunk) = source.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    let remaining = UNBOUNDED_ERROR_BODY_MAX.saturating_sub(body.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = bytes.len().min(remaining);
+                    body.extend_from_slice(&bytes[..take]);
+                    if body.len() >= UNBOUNDED_ERROR_BODY_MAX {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    return Ok(nanus_ports::error_body_snippet(
+                        &format!("<{error}>"),
+                        BODY_SNIPPET_MAX,
+                    ));
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&body);
         return Ok(nanus_ports::error_body_snippet(&text, BODY_SNIPPET_MAX));
     };
-    let mut source = response.bytes_stream();
     let mut body = Vec::new();
     while let Some(chunk) = source.next().await {
         let chunk = chunk.map_err(|_| nanus_ports::LlmError::MalformedStream {

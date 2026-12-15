@@ -77,7 +77,12 @@ fn decoded(encoded: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn exact_anthropic_profiles_encode_ordered_pixels_nested_under_original_calls_after_reload() {
-    for model in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+    for model in [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+        "claude-haiku-5-5",
+    ] {
         let adapter = nanus_adapter_anthropic::AnthropicLlm::new(
             nanus_adapter_anthropic::AnthropicConfig::new(model, "fixture-key"),
         )
@@ -169,7 +174,12 @@ fn direct_user_session() -> Session {
 
 #[tokio::test]
 async fn direct_user_images_preserve_order_and_pixels_after_store_reload_without_invented_calls() {
-    for model in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+    for model in [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+        "claude-haiku-5-5",
+    ] {
         let adapter = nanus_adapter_anthropic::AnthropicLlm::new(
             nanus_adapter_anthropic::AnthropicConfig::new(model, "fixture-key"),
         )

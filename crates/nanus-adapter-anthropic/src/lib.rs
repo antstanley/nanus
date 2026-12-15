@@ -15,7 +15,7 @@
 //!
 //! ## Adaptive thinking and signed replay
 //!
-//! Opus 5.5, Sonnet 5.5 and Fable 5.1 request adaptive thinking. Original ordered signed blocks, including
+//! Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2 and Fable 5.1 request adaptive thinking. Original ordered signed blocks, including
 //! empty thinking, are retained beside the neutral assistant response and replayed only
 //! with the unchanged system/tools/history prefix. A changed prefix strips old thinking
 //! from the derived request; the durable log remains unchanged. Other encoders use the
@@ -88,12 +88,24 @@ fn http_client(timeouts: nanus_ports::HttpTimeouts) -> reqwest::Result<reqwest::
         .build()
 }
 
+fn http3_client(config: &AnthropicConfig) -> nanus_http3::Http3Client {
+    let mut client = nanus_http3::Http3Client::new(config.timeouts());
+    if !config.http3_root_certificates().is_empty() {
+        client = client.with_root_certificates(config.http3_root_certificates().to_vec());
+    }
+    if let Some((host, addr)) = config.http3_resolve() {
+        client = client.with_resolve(host, addr);
+    }
+    client
+}
+
 /// An Anthropic Messages client.
 ///
-/// The client holds one `reqwest::Client` so connections are pooled across steps,
-/// which matters for an agent loop that issues a request per step.
+/// The client holds one `reqwest::Client` and one lazy `Http3Client` so connections are
+/// pooled across steps, which matters for an agent loop that issues a request per step.
 pub struct AnthropicLlm {
     client: reqwest::Client,
+    h3_client: nanus_http3::Http3Client,
     config: AnthropicConfig,
 }
 
@@ -116,7 +128,12 @@ impl AnthropicLlm {
     pub fn new(config: AnthropicConfig) -> Result<Self, AnthropicError> {
         let client =
             http_client(config.timeouts()).map_err(|source| AnthropicError::client(&source))?;
-        Ok(Self { client, config })
+        let h3_client = http3_client(&config);
+        Ok(Self {
+            client,
+            h3_client,
+            config,
+        })
     }
 
     /// Builds an adapter for `model`, reading the key from the environment.
@@ -186,15 +203,16 @@ impl LlmPort for AnthropicLlm {
     }
 
     fn reasoning_effort(&self, model: &str) -> Option<ReasoningEffort> {
-        // The API's own default is `high`, and only the models that take the parameter
-        // report an effort at all: Haiku 4.5 and the previous generation answer with the
-        // absence, which is the truth rather than a default. The id is the request's, not
-        // the configured one, because a runner may switch models without rebuilding the
-        // adapter — the same reason `effort_levels` takes it.
+        // The API's own default is `high` (except Opus 5.5 and Haiku 5.5, which default to
+        // `medium`), and only the models that take the parameter report an effort at all:
+        // Haiku 4.5 and the previous generation answer with the absence, which is the truth
+        // rather than a default. The id is the request's, not the configured one, because a
+        // runner may switch models without rebuilding the adapter — the same reason
+        // `effort_levels` takes it.
         if effort_levels(model).is_empty() {
             return None;
         }
-        Some(if model == "claude-opus-5-5" {
+        Some(if matches!(model, "claude-opus-5-5" | "claude-haiku-5-5") {
             ReasoningEffort::Medium
         } else {
             ReasoningEffort::High
@@ -211,10 +229,7 @@ impl LlmPort for AnthropicLlm {
         request_effort: Option<ReasoningEffort>,
     ) -> nanus_ports::ToolCallSupport {
         if self.config.base_url().trim_end_matches('/') != DEFAULT_BASE_URL
-            || !matches!(
-                model,
-                "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-fable-5-1"
-            )
+            || !config::is_adaptive_model(model)
         {
             return nanus_ports::ToolCallSupport::Unknown;
         }
@@ -340,6 +355,8 @@ impl AnthropicLlm {
     fn transport(&self) -> Transport {
         Transport {
             client: self.client.clone(),
+            h3_client: self.h3_client.clone(),
+            http_version: self.config.http_version(),
             endpoint: self.endpoint(),
             api_key: self.config.api_key().to_owned(),
             // The host survives as an owned value inside the stream: the transport failure is
@@ -357,10 +374,114 @@ impl AnthropicLlm {
 #[derive(Clone)]
 struct Transport {
     client: reqwest::Client,
+    h3_client: nanus_http3::Http3Client,
+    http_version: nanus_ports::HttpVersion,
     endpoint: String,
     api_key: String,
     host: String,
     limits: Option<nanus_ports::ResponseLimits>,
+}
+
+fn build_h3_headers(api_key: &str) -> Vec<(String, String)> {
+    vec![
+        ("x-api-key".to_owned(), api_key.to_owned()),
+        ("anthropic-version".to_owned(), API_VERSION.to_owned()),
+        ("accept".to_owned(), "text/event-stream".to_owned()),
+        ("content-type".to_owned(), "application/json".to_owned()),
+    ]
+}
+
+async fn dispatch_http(
+    transport: &Transport,
+    body: String,
+) -> Result<response::HttpResponse, String> {
+    match transport
+        .h3_client
+        .plan(transport.http_version, &transport.endpoint)
+    {
+        nanus_http3::DispatchPlan::Http3Only => {
+            let headers = build_h3_headers(&transport.api_key);
+            transport
+                .h3_client
+                .post_stream(&transport.endpoint, &headers, body)
+                .await
+                .map(|resp| response::HttpResponse::from_http3(resp, transport.host.clone()))
+                .map_err(|err| {
+                    AnthropicError::transport_message(err.to_string(), &transport.host).to_string()
+                })
+        }
+        nanus_http3::DispatchPlan::Http3WithFallback { target_port } => {
+            let headers = build_h3_headers(&transport.api_key);
+            match transport
+                .h3_client
+                .post_stream_to_port(&transport.endpoint, target_port, &headers, body.clone())
+                .await
+            {
+                Ok(resp) => Ok(response::HttpResponse::from_http3(
+                    resp,
+                    transport.host.clone(),
+                )),
+                Err(err) if err.is_before_dispatch() => {
+                    if let Some(origin) = nanus_http3::Origin::from_https_url(&transport.endpoint) {
+                        transport.h3_client.alt_svc_cache().mark_failed(&origin);
+                    }
+                    tracing::debug!(
+                        endpoint = %transport.endpoint,
+                        error = %err,
+                        "http/3 connect failed before dispatch; falling back to http/2 or http/1.1"
+                    );
+                    dispatch_classic(transport, body).await
+                }
+                Err(err) => Err(AnthropicError::transport_message(
+                    err.to_string(),
+                    &transport.host,
+                )
+                .to_string()),
+            }
+        }
+        nanus_http3::DispatchPlan::Classic => dispatch_classic(transport, body).await,
+    }
+}
+
+async fn dispatch_classic(
+    transport: &Transport,
+    body: String,
+) -> Result<response::HttpResponse, String> {
+    let sent = transport
+        .client
+        .post(&transport.endpoint)
+        // The credential is a header of its own rather than a bearer token, and the
+        // version is declared on every request: there is no "latest", which is what makes
+        // this client's expectations explicit.
+        .header("x-api-key", &transport.api_key)
+        .header("anthropic-version", API_VERSION)
+        .header("accept", "text/event-stream")
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await;
+    match sent {
+        Ok(response) => {
+            if transport.http_version == nanus_ports::HttpVersion::Auto
+                && let Some(origin) = nanus_http3::Origin::from_https_url(&transport.endpoint)
+            {
+                let values: Vec<&str> = response
+                    .headers()
+                    .get_all("alt-svc")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .collect();
+                if !values.is_empty() {
+                    transport.h3_client.alt_svc_cache().observe(&origin, values);
+                }
+            }
+            Ok(response::HttpResponse::from_reqwest(
+                response,
+                transport.host.clone(),
+            ))
+        }
+        Err(source) => Err(AnthropicError::transport(&source, &transport.host).to_string()),
+    }
 }
 
 /// Sends exactly `body` over `transport` and decodes the answer with `accumulator`.
@@ -368,33 +489,9 @@ struct Transport {
 /// Nothing touches the network until the returned stream is polled: the request is built
 /// inside the future the stream resolves first.
 fn send(transport: Transport, body: String, accumulator: wire::StreamAccumulator) -> LlmStream {
-    let Transport {
-        client,
-        endpoint,
-        api_key,
-        host,
-        limits,
-    } = transport;
-    let stream_host = host.clone();
-    let credential = api_key.clone();
-    let response = async move {
-        let sent = client
-            .post(&endpoint)
-            // The credential is a header of its own rather than a bearer token, and the
-            // version is declared on every request: there is no "latest", which is what makes
-            // this client's expectations explicit.
-            .header("x-api-key", api_key)
-            .header("anthropic-version", API_VERSION)
-            .header("accept", "text/event-stream")
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
-            .await;
-        match sent {
-            Ok(response) => Ok(response),
-            Err(source) => Err(AnthropicError::transport(&source, &host).to_string()),
-        }
-    };
+    let limits = transport.limits;
+    let credential = transport.api_key.clone();
+    let response = async move { dispatch_http(&transport, body).await };
 
     let mut accumulator = Some(accumulator);
     let stream = futures::stream::once(response).flat_map(move |outcome| match outcome {
@@ -407,12 +504,15 @@ fn send(transport: Transport, body: String, accumulator: wire::StreamAccumulator
             // request puts the key in them. It is taken out here, before the sentence reaches
             // a terminal or the session log.
             let secret = credential.clone();
-            let decoded = response::decode(response, stream_host.clone(), accumulator, limits)
+            let decoded = response::decode(response, accumulator, limits)
                 .map(move |event| nanus_ports::redact_failure(event, &secret));
             let announced: EventStream = Box::pin(head.chain(decoded));
             announced
         }
-        Err(message) => error_stream_owned(message),
+        Err(message) => {
+            let redacted = nanus_ports::redact_failure(LlmEvent::Error(message), &credential);
+            Box::pin(futures::stream::iter(vec![redacted]))
+        }
     });
     Box::pin(stream)
 }
@@ -517,6 +617,14 @@ mod tests {
         assert_eq!(
             legacy.reasoning_effort("claude-sonnet-5"),
             Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            legacy.reasoning_effort("claude-fable-5-2"),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            legacy.reasoning_effort("claude-haiku-5-5"),
+            Some(ReasoningEffort::Medium)
         );
         assert_eq!(API_VERSION, "2023-06-01");
     }

@@ -75,10 +75,7 @@ pub const PROTOCOL: &str = "anthropic.messages";
 /// Whether `model` on this configuration can carry a managed projection.
 pub fn support(config: &AnthropicConfig, model: &str) -> ManagedSupport {
     if config.base_url().trim_end_matches('/') == DEFAULT_BASE_URL
-        && matches!(
-            model,
-            "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-fable-5-1"
-        )
+        && crate::config::is_adaptive_model(model)
     {
         ManagedSupport::Supported {
             policy_version: POLICY_VERSION,

@@ -4,15 +4,19 @@
 //! context window and output ceiling, so an unset budget means the same numbers on both plans.
 //! Efforts, function-tool admission, image support, preflight and managed context stay API-only.
 //!
-//! Checked 2026-10-03: <https://docs.z.ai/guides/capabilities/thinking>,
-//! <https://docs.z.ai/api-reference/llm/chat-completion>, and the GLM-5.3,
+//! Checked 2026-10-03 and 2026-12-15: <https://docs.z.ai/guides/capabilities/thinking>,
+//! <https://docs.z.ai/api-reference/llm/chat-completion>, and the GLM-5.4, GLM-5.3,
 //! GLM-5.2 and GLM-5.3-Flash/FlashX model pages under <https://docs.z.ai/guides/>.
 //! The advertised 1M context is conservatively interpreted as decimal 1,000,000;
-//! the API reference states the exact output ceiling as 131,072.
+//! the API reference states the exact output ceiling as 131,072. GLM-5.4 uses forced thinking
+//! (`low`/`high`/`max`, defaulting to `max`) and documents native multimodal image input on
+//! `/api/paas/v4/chat/completions`, so its image support is marked `Supported` with
+//! [`ImageProfile::ZaiGlm54Patch28V1`] on the official API endpoint while Coding Plan and
+//! gateways inherit no image support.
 
 use nanus_ports::{
-    ChatRequest, ImageInputSupport, LlmError, LlmResult, ModelCapabilities, ReasoningEffort,
-    ToolCallSupport,
+    ChatRequest, ImageInputSupport, ImageProfile, LlmError, LlmResult, ModelCapabilities,
+    ReasoningEffort, ToolCallSupport,
 };
 
 use crate::{OpenAiConfig, Protocol, Vendor, ZAI_BASE_URL, ZAI_CODING_BASE_URL};
@@ -34,6 +38,14 @@ const DYNAMIC_EFFORTS: [ReasoningEffort; 7] = [
     ReasoningEffort::Max,
 ];
 
+/// Whether `model` is one of the exact z.ai models with recorded API metadata.
+fn is_known_model(model: &str) -> bool {
+    matches!(
+        model,
+        "glm-5.4" | "glm-5.3-flashx" | "glm-5.3-flash" | "glm-5.3" | "glm-5.2"
+    )
+}
+
 /// Evidence requires the exact API endpoint, Chat wire and exact model id.
 pub fn known_api(config: &OpenAiConfig, model: &str) -> bool {
     config.vendor() == Vendor::Zai
@@ -42,10 +54,7 @@ pub fn known_api(config: &OpenAiConfig, model: &str) -> bool {
             config.resolve_protocol(model),
             Ok(Protocol::ChatCompletions)
         )
-        && matches!(
-            model,
-            "glm-5.3-flashx" | "glm-5.3-flash" | "glm-5.3" | "glm-5.2"
-        )
+        && is_known_model(model)
 }
 
 /// An exact model on the Coding Plan endpoint and Chat wire, which shares the API's limits only.
@@ -56,10 +65,7 @@ fn known_coding_plan(config: &OpenAiConfig, model: &str) -> bool {
             config.resolve_protocol(model),
             Ok(Protocol::ChatCompletions)
         )
-        && matches!(
-            model,
-            "glm-5.3-flashx" | "glm-5.3-flash" | "glm-5.3" | "glm-5.2"
-        )
+        && is_known_model(model)
 }
 
 /// Returns API-specific efforts without changing the stock Coding Plan table.
@@ -97,13 +103,17 @@ pub fn capabilities(config: &OpenAiConfig, model: &str) -> ModelCapabilities {
     if !known_api(config, model) {
         return ModelCapabilities::default();
     }
+    let (image_input, image_profile) = match model {
+        "glm-5.4" => (
+            ImageInputSupport::Supported,
+            Some(ImageProfile::ZaiGlm54Patch28V1),
+        ),
+        "glm-5.3" | "glm-5.2" => (ImageInputSupport::Unsupported, None),
+        _ => (ImageInputSupport::Unknown, None),
+    };
     ModelCapabilities {
-        image_input: if matches!(model, "glm-5.3" | "glm-5.2") {
-            ImageInputSupport::Unsupported
-        } else {
-            ImageInputSupport::Unknown
-        },
-        image_profile: None,
+        image_input,
+        image_profile,
         context_window_tokens: Some(CONTEXT_TOKENS),
         max_input_tokens: Some(CONTEXT_TOKENS),
         max_output_tokens: Some(OUTPUT_TOKENS),

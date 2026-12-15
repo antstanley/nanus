@@ -133,7 +133,7 @@ fn capability_evidence_belongs_to_the_selected_wire_and_endpoint() {
             assert!(caps.max_output_tokens.is_some());
         }
         assert_eq!(
-            adapter.capabilities("gpt-6.2-sol"),
+            adapter.capabilities("gpt-6.9-future"),
             nanus_ports::ModelCapabilities::default()
         );
     }

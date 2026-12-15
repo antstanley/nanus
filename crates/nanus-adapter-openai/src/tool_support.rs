@@ -1,6 +1,6 @@
 //! Exact API tool contracts, separate from image profiles and generic token metadata.
 //!
-//! Sources (checked 2026-10-03): each exact model's page under
+//! Sources (checked 2026-10-03 and 2026-12-15): each exact model's page under
 //! <https://developers.openai.com/api/docs/models/> and the protocol restrictions in
 //! <https://developers.openai.com/api/docs/guides/function-calling>.
 //! No API evidence is inherited by a subscription backend or arbitrary gateway.
@@ -26,15 +26,7 @@ pub fn support(
     }
     if config.vendor() != Vendor::OpenAi
         || config.base_url().trim_end_matches('/') != OPENAI_BASE_URL
-        || !matches!(
-            model,
-            "gpt-6-astra"
-                | "gpt-6.1-sol"
-                | "gpt-6-luna"
-                | "gpt-5.6-sol"
-                | "gpt-5.6-terra"
-                | "gpt-5.6-luna"
-        )
+        || !Vendor::OpenAi.models().contains(&model)
     {
         return ToolCallSupport::Unknown;
     }
@@ -47,13 +39,17 @@ pub fn support(
     }
     match (protocol, model, effort) {
         (Protocol::Responses, _, _) => ToolCallSupport::Supported,
-        (Protocol::ChatCompletions, "gpt-6-astra" | "gpt-6.1-sol", _) => {
-            ToolCallSupport::Unsupported
-        }
-        (Protocol::ChatCompletions, "gpt-6-luna", ReasoningEffort::None) => {
+        (
+            Protocol::ChatCompletions,
+            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.2-sol" | "gpt-6.1-sol",
+            _,
+        ) => ToolCallSupport::Unsupported,
+        (Protocol::ChatCompletions, "gpt-6.1-terra" | "gpt-6-luna", ReasoningEffort::None) => {
             ToolCallSupport::Supported
         }
-        (Protocol::ChatCompletions, "gpt-6-luna", _) => ToolCallSupport::Unsupported,
+        (Protocol::ChatCompletions, "gpt-6.1-terra" | "gpt-6-luna", _) => {
+            ToolCallSupport::Unsupported
+        }
         // The current initial evidence covers the older models' Responses wire only.
         (Protocol::ChatCompletions, _, _) => ToolCallSupport::Unknown,
     }

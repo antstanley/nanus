@@ -78,8 +78,7 @@ async fn observe(frames: &[Value], limits: ResponseLimits) -> Vec<LlmEvent> {
     let accumulator = crate::responses::StreamAccumulator::with_prefix("a".repeat(64), limits)
         .expect("admitted digest");
     let stream = decode(
-        response,
-        endpoint,
+        HttpResponse::from_reqwest(response, endpoint),
         Cow::Borrowed(crate::Vendor::OpenAi.as_str()),
         Decoder::Responses(Box::new(accumulator)),
         Some(limits),

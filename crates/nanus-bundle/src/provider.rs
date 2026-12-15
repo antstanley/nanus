@@ -167,14 +167,14 @@ static DEEPSEEK_PLANS: [Plan; 1] = [Plan {
 
 /// z.ai's plans: the API and the coding subscription, the same protocol at two hosts and two keys.
 ///
-/// Both default to `glm-5.3-flashx`. The coding subscription takes a coding-plan key rather than the
+/// Both default to `glm-5.4`. The coding subscription takes a coding-plan key rather than the
 /// pay-as-you-go API key, so it is filed under its own account: a reader who set one for the API is
 /// asked for one for the coding plan rather than having the API key quietly sent to the coding host.
 static ZAI_PLANS: [Plan; 2] = [
     Plan {
         name: DEFAULT_PLAN,
         endpoint: nanus_adapter_openai::ZAI_BASE_URL,
-        model: Some("glm-5.3-flashx"),
+        model: Some("glm-5.4"),
         refusal: None,
         credential: None,
         protocol: Some(Protocol::ChatCompletions),
@@ -185,7 +185,7 @@ static ZAI_PLANS: [Plan; 2] = [
         endpoint: nanus_adapter_openai::ZAI_CODING_BASE_URL,
         // The coding host serves the same models, so the plan changes where a
         // request goes and which key it carries, and nothing else.
-        model: Some("glm-5.3-flashx"),
+        model: Some("glm-5.4"),
         refusal: None,
         credential: Some(PlanCredential::Key {
             account: "zai:coding",
@@ -219,7 +219,7 @@ static OPENAI_PLANS: [Plan; 2] = [
     Plan {
         name: DEFAULT_PLAN,
         endpoint: nanus_adapter_openai::OPENAI_BASE_URL,
-        model: Some("gpt-6-astra"),
+        model: Some("gpt-6.3-astra"),
         refusal: None,
         credential: None,
         protocol: Some(Protocol::ChatCompletions),
@@ -228,7 +228,7 @@ static OPENAI_PLANS: [Plan; 2] = [
     Plan {
         name: "subscription",
         endpoint: nanus_adapter_openai::OPENAI_SUBSCRIPTION_BASE_URL,
-        model: Some("gpt-6.1-sol"),
+        model: Some("gpt-6.2-sol"),
         refusal: None,
         credential: Some(PlanCredential::Oauth {
             account: "openai:subscription",
@@ -770,6 +770,7 @@ pub struct Selection {
     model: String,
     models: Vec<String>,
     endpoint: String,
+    http_version: nanus_ports::HttpVersion,
     instance_max_tokens: Option<u32>,
     instance_context_budget: Option<u32>,
     instance_effort: Option<nanus_adapter_config::ReasoningEffort>,
@@ -836,6 +837,7 @@ impl Selection {
                 .map(|id| (*id).to_owned())
                 .collect(),
             endpoint,
+            http_version: config.http_version.to_port(),
             instance_max_tokens: None,
             instance_context_budget: None,
             instance_effort: None,
@@ -887,6 +889,10 @@ impl Selection {
             model,
             models: custom_models(instance),
             endpoint,
+            http_version: instance
+                .http_version
+                .unwrap_or(config.http_version)
+                .to_port(),
             instance_max_tokens: instance.max_tokens,
             instance_context_budget: instance.context_budget,
             instance_effort: instance.reasoning_effort,
@@ -930,6 +936,7 @@ impl Selection {
                 .map(|id| (*id).to_owned())
                 .collect(),
             endpoint: plan.endpoint.to_owned(),
+            http_version: nanus_ports::HttpVersion::default(),
             instance_max_tokens: None,
             instance_context_budget: None,
             instance_effort: None,
@@ -948,6 +955,12 @@ impl Selection {
     #[must_use]
     pub fn provider_name(&self) -> &str {
         self.provider.name()
+    }
+
+    /// Returns the resolved HTTP transport version policy for this selection.
+    #[must_use]
+    pub const fn http_version(&self) -> nanus_ports::HttpVersion {
+        self.http_version
     }
 
     /// Returns the plan name in force (`"api"` for custom instances).
@@ -1004,7 +1017,7 @@ impl Selection {
             && (self.endpoint.trim_end_matches('/') != nanus_adapter_openai::ZAI_BASE_URL
                 || !matches!(
                     self.model.as_str(),
-                    "glm-5.3-flashx" | "glm-5.3-flash" | "glm-5.3" | "glm-5.2"
+                    "glm-5.4" | "glm-5.3-flashx" | "glm-5.3-flash" | "glm-5.3" | "glm-5.2"
                 )) {
             None
         } else {
@@ -1233,9 +1246,28 @@ mod tests {
                 128_000,
                 Some(1_000_000),
             ),
+            (
+                "anthropic",
+                None,
+                "claude-fable-5-2",
+                128_000,
+                Some(1_000_000),
+            ),
+            (
+                "anthropic",
+                None,
+                "claude-haiku-5-5",
+                128_000,
+                Some(1_000_000),
+            ),
             ("anthropic", None, "claude-haiku-4-5-20251001", 64_000, None),
+            ("zai", None, "glm-5.4", 131_072, Some(1_000_000)),
+            ("zai", Some("coding"), "glm-5.4", 131_072, Some(1_000_000)),
             ("zai", None, "glm-5.3", 131_072, Some(1_000_000)),
             ("zai", Some("coding"), "glm-5.3", 131_072, Some(1_000_000)),
+            ("openai", None, "gpt-6.3-astra", 128_000, Some(1_050_000)),
+            ("openai", None, "gpt-6.2-sol", 128_000, Some(1_050_000)),
+            ("openai", None, "gpt-6.1-terra", 128_000, Some(1_050_000)),
             ("openai", None, "gpt-6-astra", 128_000, Some(1_050_000)),
             ("inception", None, "mercury-3", 131_072, Some(1_000_000)),
             ("inception", None, "mercury-2.5", 65_536, Some(260_000)),
@@ -1326,11 +1358,20 @@ mod tests {
         let selection = Selection::resolve(&openai).expect("openai resolves");
         assert_eq!(*selection.provider(), Provider::OpenAi);
         assert_eq!(selection.endpoint(), "https://api.openai.com/v1");
-        assert_eq!(selection.model(), "gpt-6-astra");
+        assert_eq!(selection.model(), "gpt-6.3-astra");
         assert_eq!(
             selection.credential_env().as_deref(),
             Some("OPENAI_API_KEY")
         );
+
+        let zai = NanusConfig {
+            provider: Some(String::from("zai")),
+            ..config()
+        };
+        let selection = Selection::resolve(&zai).expect("zai resolves");
+        assert_eq!(*selection.provider(), Provider::Zai);
+        assert_eq!(selection.model(), "glm-5.4");
+        assert_eq!(selection.endpoint(), "https://api.z.ai/api/paas/v4");
 
         let anthropic = NanusConfig {
             provider: Some(String::from("anthropic")),
@@ -1396,7 +1437,7 @@ mod tests {
         );
     }
 
-    /// The subscription plan starts on `gpt-6.1-sol` at `high`; a step the configuration names
+    /// The subscription plan starts on `gpt-6.2-sol` at `high`; a step the configuration names
     /// wins, and the API plan keeps the neutral default.
     #[test]
     fn the_subscription_plan_defaults_to_sol_on_high_unless_a_step_is_named() {
@@ -1407,7 +1448,7 @@ mod tests {
             ..config()
         };
         let selection = Selection::resolve(&subscription).expect("the plan resolves");
-        assert_eq!(selection.model(), "gpt-6.1-sol");
+        assert_eq!(selection.model(), "gpt-6.2-sol");
         assert_eq!(selection.effort(None), nanus_ports::ReasoningEffort::High);
         // An explicit `medium` is a choice, not an absence, and it must survive.
         assert_eq!(
@@ -1688,6 +1729,7 @@ mod tests {
                     .iter()
                     .map(|(header, value)| ((*header).to_owned(), (*value).to_owned()))
                     .collect(),
+                http_version: None,
             },
         );
         config
@@ -1816,6 +1858,7 @@ mod tests {
                     reasoning_effort: None,
                     stream_usage: true,
                     headers: BTreeMap::new(),
+                    http_version: None,
                 },
             );
             let error = Selection::resolve(&config)

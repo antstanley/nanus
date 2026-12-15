@@ -191,6 +191,10 @@ async fn openai_completes_the_tool_group_before_labelled_ordered_pixel_attachmen
     );
     // Each exact model carries its own profile; a neighbour without evidence has none.
     for model in [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
         "gpt-6.1-sol",
         "gpt-6-luna",
         "gpt-5.6-sol",
@@ -201,13 +205,29 @@ async fn openai_completes_the_tool_group_before_labelled_ordered_pixel_attachmen
         assert_eq!(caps.image_input, nanus_ports::ImageInputSupport::Supported);
         assert_eq!(caps.require_image_profile(model).unwrap().model(), model);
     }
-    for model in ["gpt-5.5", "gpt-5", "gpt-6.2-sol", "gpt-6-astra-mini"] {
+    for model in ["gpt-5.5", "gpt-5", "gpt-6.9-future", "gpt-6-astra-mini"] {
         assert_eq!(
             adapter.capabilities(model).image_input,
             nanus_ports::ImageInputSupport::Unknown,
             "{model}"
         );
     }
+    let zai = nanus_adapter_openai::OpenAiLlm::new(nanus_adapter_openai::OpenAiConfig::new(
+        nanus_adapter_openai::Vendor::Zai,
+        "glm-5.4",
+        "fixture-key",
+    ))
+    .unwrap();
+    let glm54 = zai.capabilities("glm-5.4");
+    assert_eq!(glm54.image_input, nanus_ports::ImageInputSupport::Supported);
+    assert_eq!(
+        glm54.require_image_profile("glm-5.4").unwrap().model(),
+        "glm-5.4"
+    );
+    assert_eq!(
+        zai.capabilities("glm-5.3-flashx").image_input,
+        nanus_ports::ImageInputSupport::Unknown
+    );
 }
 
 #[tokio::test]
@@ -272,8 +292,12 @@ async fn the_chatgpt_backend_supports_every_profiled_model_and_refuses_the_rest_
     let adapter = nanus_adapter_openai::OpenAiLlm::new(config).unwrap();
     // The backend was run with every profiled model, so those are Supported there too.
     for model in [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
         "gpt-6-astra",
+        "gpt-6.2-sol",
         "gpt-6.1-sol",
+        "gpt-6.1-terra",
         "gpt-6-luna",
         "gpt-5.6-sol",
         "gpt-5.6-terra",

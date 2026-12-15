@@ -72,6 +72,7 @@ pub mod context;
 pub mod control;
 pub mod error;
 pub mod fs;
+pub mod http;
 pub mod llm;
 pub mod record_admission;
 pub mod response_frames;
@@ -108,6 +109,7 @@ pub use fs::{
     SearchQuery, WriteMode, WriteOutcome, check_edit_count, ensure_within, normalize,
     occurrence_count,
 };
+pub use http::HttpVersion;
 pub use llm::{
     ChatRequest, FinishReason, LlmError, LlmEvent, LlmHandle, LlmPort, LlmResult, LlmStream,
     ManagedRequest, ManagedSupport, OVERSIZED_ARGUMENTS, PreparedModelCall, PromptCacheRetention,

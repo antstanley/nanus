@@ -67,6 +67,7 @@ does not link the interface, and `nanus-tui` does not link the agent loop. See
 | `crates/nanus-kernel` | The Cordis framework: revertible effects, reactive coeffects, service registry, typed events, plugin lifecycle. Depends only on `tokio`; documented as a standalone library. |
 | `crates/nanus-domain` | Messages, the tool contract, the append-only session log, prompt assembly, approval policy, the turn machine. Pure. |
 | `crates/nanus-ports` | The boundary: port traits (`LlmPort`, `FsPort`, `ShellPort`, `StorePort`, `ClockPort`) and the service keys that let provider and consumer meet without sharing a value. No I/O. |
+| `crates/nanus-http3` | Native HTTP/3 over QUIC (`quinn` + `h3` + `rustls`) streaming client and same-origin `Alt-Svc` cache shared by the three HTTP model adapters. |
 | `crates/nanus-adapter-deepseek` | Request encoding, SSE decoding, streaming, tool-call reassembly. |
 | `crates/nanus-adapter-openai` | OpenAI-compatible transport for OpenAI, z.ai and Inception Labs, with vendor tables and exact endpoint/model admission modules; API evidence does not qualify Coding Plan or gateways. |
 | `crates/nanus-adapter-anthropic` | The Messages API: a top-level system field, tool results as user turns, event-typed streaming. |
@@ -226,6 +227,11 @@ Contract to preserve:
   never writes the configuration. See `docs/design.md`.
 - `read_video` / `ffmpeg_dir` — whether the agent offers the optional `read_video` tool, and where
   `ffmpeg` and `ffprobe` live when they are not on `PATH`. Off by default. See `docs/features.md`.
+- `http_version` — outbound HTTP transport policy (`auto`, the default, `http3`, or `http3_only`),
+  configurable top-level or per `[providers.<name>]` instance. `auto` uses HTTP/1.1 or HTTP/2 and
+  upgrades same-origin `https://` endpoints on `Alt-Svc: h3` with pre-dispatch fallback; `http3`
+  prefers HTTP/3 immediately with pre-dispatch fallback; `http3_only` requires HTTP/3 over
+  `https://` exclusively. `nanus config` prints the resolved policy. See `docs/features.md`.
 - `markdown` / `mermaid` — whether the interface renders the model's answers as markdown
   and draws `mermaid` fences as text diagrams. Both default to `true`. Only the model's
   *answer* is ever parsed: reasoning and tool output are drawn verbatim, so a diff cannot

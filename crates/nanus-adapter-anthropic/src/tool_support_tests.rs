@@ -35,7 +35,13 @@ fn request(model: &str) -> ChatRequest {
 fn exact_messages_models_resolve_their_defaults_and_refuse_effort_coercion() {
     let llm =
         AnthropicLlm::new(AnthropicConfig::new("claude-opus-5-5", "fixture")).expect("adapter");
-    for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"] {
+    for model in [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+    ] {
         assert_eq!(
             llm.tool_call_support(model, None),
             ToolCallSupport::Supported
@@ -118,9 +124,12 @@ async fn unsupported_literal_effort_refuses_tool_replay_before_tcp_but_preserves
         .resolve("api.anthropic.com", listener.local_addr().expect("address"))
         .build()
         .expect("client");
+    let config = AnthropicConfig::new("claude-opus-5-5", "fixture");
+    let h3_client = crate::http3_client(&config);
     let llm = AnthropicLlm {
-        config: AnthropicConfig::new("claude-opus-5-5", "fixture"),
         client,
+        h3_client,
+        config,
     };
     for effort in [ReasoningEffort::None, ReasoningEffort::Minimal] {
         let mut request = request("claude-opus-5-5");

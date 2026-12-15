@@ -2094,6 +2094,7 @@ fn print_provider_summary(
     println!("provider: {}", provider_display(selection));
     println!("model: {}", selection.model());
     println!("endpoint: {}", selection.endpoint());
+    println!("http version: {}", selection.http_version());
     println!("max tokens: {}", max_tokens_display(config, selection));
     println!(
         "reasoning effort: {}",
@@ -3344,6 +3345,7 @@ mod tests {
                 reasoning_effort: None,
                 stream_usage: true,
                 headers: std::collections::BTreeMap::new(),
+                http_version: None,
             },
         );
         assert_eq!(
@@ -3403,6 +3405,7 @@ mod tests {
                 reasoning_effort: None,
                 stream_usage: true,
                 headers: std::collections::BTreeMap::new(),
+                http_version: None,
             },
         );
         // z.ai's coding plan takes a key of its own, so a key is exactly what it wants.
@@ -3442,6 +3445,7 @@ mod tests {
                 reasoning_effort: None,
                 stream_usage: true,
                 headers: std::collections::BTreeMap::new(),
+                http_version: None,
             },
         );
         // `openai` offers one authorizable plan, so the plan may be left off.
@@ -3499,6 +3503,7 @@ mod tests {
                 reasoning_effort: None,
                 stream_usage: false,
                 headers,
+                http_version: None,
             },
         );
         let selection = Selection::resolve(&config).expect("resolves");

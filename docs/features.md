@@ -263,13 +263,13 @@ why the goal tools are five and not fifteen.
 
 Five built-in providers plus any number of named `openai-chat-completions` instances defined under `[providers.<name>]`, selected with `provider` in the configuration. Each is an adapter that implements `LlmPort`, and nothing in the tools, the domain, or the loop knows which one is in use.
 
-| Provider             | Adapter                   | Models offered                                                                                                              | Plans                  |
-| -------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| `deepseek` (default) | `nanus-adapter-deepseek`  | `deepseek-flash`, `deepseek-v4-pro`                                                                                         | `api`                  |
-| `zai`                | `nanus-adapter-openai`    | `glm-5.3-flashx`, `glm-5.3-flash`, `glm-5.3`, `glm-5.2`                                                                     | `api`, `coding`        |
-| `anthropic`          | `nanus-adapter-anthropic` | `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-1`, `claude-haiku-4-5-20251001`, `claude-sonnet-5`, `claude-opus-5` | `api`                  |
-| `openai`             | `nanus-adapter-openai`    | `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`                                  | `api`, `subscription`¹ |
-| `inception`          | `nanus-adapter-openai`    | `mercury-3`, `mercury-2.5`, `mercury-2`                                                                                     | `api`                  |
+| Provider             | Adapter                   | Models offered                                                                                                                                      | Plans                  |
+| -------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| `deepseek` (default) | `nanus-adapter-deepseek`  | `deepseek-flash`, `deepseek-v4-pro`                                                                                                                 | `api`                  |
+| `zai`                | `nanus-adapter-openai`    | `glm-5.4`, `glm-5.3-flashx`, `glm-5.3-flash`, `glm-5.3`, `glm-5.2`                                                                                  | `api`, `coding`        |
+| `anthropic`          | `nanus-adapter-anthropic` | `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-haiku-5-5`, `claude-fable-5-1`, `claude-haiku-4-5-20251001`, `claude-sonnet-5`, `claude-opus-5` | `api`                  |
+| `openai`             | `nanus-adapter-openai`    | `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`, `gpt-6.2-astra`, `gpt-6-astra`, `gpt-6.1-sol`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna` | `api`, `subscription`¹ |
+| `inception`          | `nanus-adapter-openai`    | `mercury-3`, `mercury-2.5`, `mercury-2`                                                                                                             | `api`                  |
 
 ¹ The OpenAI `subscription` plan is a ChatGPT account **authorized with OAuth** rather than a typed
 key: choosing it runs the device flow, files the token set under `openai:subscription`, and reaches
@@ -280,7 +280,7 @@ leaves, not only at a start, so an agent that serves for longer than an access t
 working; the store is read again first, so a grant another nanus process renewed is used as it is.
 On the `api` plan, models from `gpt-5.6` on (read from the id's version, so a later model is
 covered) go to the Responses API too, chosen per request; older ids stay on chat completions. The
-plan starts on `gpt-6.1-sol` at `high` effort; a `reasoning_effort` in the configuration, or a
+plan starts on `gpt-6.2-sol` at `high` effort; a `reasoning_effort` in the configuration, or a
 remembered selection, wins over that default.
 
 The Inception `api` plan is Mercury's OpenAI-compatible chat-completions endpoint at
@@ -309,6 +309,15 @@ models serve other endpoints or arrangements and are not offered as chat models.
 - **Streaming responses** over SSE, with reasoning content and tool calls
   reassembled from their frames. DeepSeek, z.ai and Inception send `data:`-framed chunks ending
   in `[DONE]`; Anthropic sends event-typed frames ending in `message_stop`.
+- **HTTP/3 and SSE over HTTP/3.** All three HTTP model adapters (`nanus-adapter-anthropic`,
+  `nanus-adapter-deepseek`, and `nanus-adapter-openai`, covering both Chat Completions and the
+  Responses API) stream SSE over HTTP/3 (QUIC / TLS 1.3 via `nanus-http3`) as well as HTTP/2 and
+  HTTP/1.1. Controlled by `http_version` at the top level of `config.toml` or per
+  `[providers.<name>]` instance: `auto` (the default; uses HTTP/1.1 or HTTP/2 and upgrades
+  same-origin `https://` endpoints on `Alt-Svc: h3` with pre-dispatch fallback), `http3` (tries
+  HTTP/3 immediately on `https://` with pre-dispatch fallback to HTTP/2 / HTTP/1.1), or
+  `http3_only` (requires HTTP/3 over `https://` and never falls back). Redirects and cross-host
+  `Alt-Svc` authorities are never followed.
 - **Exact wire selection for library hosts.** `OpenAiConfig::set_protocol_preference` accepts
   `Automatic` (the stock default) or `Exact(ChatCompletions | Responses)`. Exact selection overrides
   model routing and the fallback set by `set_protocol`; an incompatible z.ai, Inception or
@@ -370,9 +379,10 @@ models serve other endpoints or arrangements and are not offered as chat models.
   returns `ToolCallSupport::{Supported, Unsupported, Unknown}` for the actual endpoint/wire/model
   and effective effort; absence inherits the adapter default, while explicit `ReasoningEffort::None`
   disables reasoning where representable. Legacy ports default Unknown. Official exact DeepSeek
-  Flash/Pro and Anthropic Opus/Sonnet 5.5/Fable 5.1 ordinary tools have local entries. Six exact
-  OpenAI models have Responses entries; Astra/Sol Chat refuses tools, Luna Chat requires effective
-  None, and other Chat/subscription/custom combinations remain Unknown. Known z.ai API entries
+  Flash/Pro and Anthropic Opus/Sonnet/Haiku 5.5 and Fable 5.2/5.1 ordinary tools have local entries.
+  Ten exact OpenAI models have Responses entries; Astra/Sol Chat refuses tools, GPT-6.1 Terra and
+  GPT-6 Luna Chat require effective None, and other Chat/subscription/custom combinations remain
+  Unknown. Known z.ai API entries
   are scoped separately below; Coding Plan has no inherited API evidence. Inception's three
   offered chat models are Supported on the documented endpoint and Chat wire, at every neutral
   effort, and Unknown elsewhere. Images and token
@@ -381,15 +391,17 @@ models serve other endpoints or arrangements and are not offered as chat models.
   valid text-only mapping remain. Strict hosts must query/delegate and require Supported themselves.
   Anthropic None/Minimal tool controls refuse rather than qualifying through coercion to low;
   native low effort is supported. [Contracts and scoped verification](../.specs/changes/2026-09-30-library_embedding_and_multimodal_results.md#local-generic-tool-support-implementation--2026-10-03).
-- **Exact z.ai API admission.** Official Chat requests for `glm-5.3-flashx`, `glm-5.3-flash`,
-  `glm-5.3` and `glm-5.2` have local text/output and ordinary function-tool metadata. The
-  advertised 1M context is conservatively interpreted as decimal 1,000,000; the exact output
-  maximum is 131,072. GLM-5.3 variants accept low/high/max on the API; GLM-5.2 accepts all seven
-  neutral spellings with enabled thinking. Known API models start at max. Explicit choices win
-  and invalid choices refuse before HTTP. Direct text requests also check context/output and
-  the 128-function limit without requiring a caller budget. Coding Plan, custom endpoints and
-  unknown ids retain stock defaults/behavior and Unknown metadata. Text-only GLM-5.3/5.2 image
-  input is Unsupported; Flash/FlashX images remain Unknown with no image profile or promotion.
+- **Exact z.ai API admission.** Official Chat requests for `glm-5.4`, `glm-5.3-flashx`,
+  `glm-5.3-flash`, `glm-5.3` and `glm-5.2` have local text/output and ordinary function-tool
+  metadata. The advertised 1M context is conservatively interpreted as decimal 1,000,000; the exact
+  output maximum is 131,072. GLM-5.4 and the GLM-5.3 variants accept low/high/max on the API;
+  GLM-5.2 accepts all seven neutral spellings with enabled thinking. Known API models start at max.
+  Explicit choices win and invalid choices refuse before HTTP. Direct text requests also check
+  context/output and the 128-function limit without requiring a caller budget. Coding Plan, custom
+  endpoints and unknown ids retain stock defaults/behavior and Unknown metadata. Text-only
+  GLM-5.3/5.2 image input is Unsupported; GLM-5.4 image input is Supported on the official API
+  endpoint (`zai-glm54-patch28-v1`) per vendor docs, while Coding Plan and Flash/FlashX images
+  remain Unknown.
   [Contract, fixtures and limits](../.specs/changes/2026-10-03-zai_api_admission.review.md).
 - **Exact Inception API admission.** Official Chat requests for `mercury-3`, `mercury-2.5` and
   `mercury-2` have local text-only limits and ordinary function-tool metadata. The service's own
@@ -415,9 +427,10 @@ models serve other endpoints or arrangements and are not offered as chat models.
   scale) and Inception (mapped onto its four documented steps). Anthropic is different: the file's
   `reasoning_effort` is **not** applied to it, and a
   step the reader _chooses_ — in the interface, or remembered from a switch — is sent as
-  `output_config.effort` (`low` through `max`) to the 5-series models (Sonnet 5.5, Opus 5.5, Fable 5.1,
-  and the earlier Sonnet 5 and Opus 5). Haiku 4.5 takes no effort at all, so none is sent and none is
-  offered. Opus 5.5, Sonnet 5.5 and Fable 5.1 also request adaptive thinking.
+  `output_config.effort` (`low` through `max`) to the 5-series models (Sonnet 5.5, Opus 5.5,
+  Fable 5.2, Haiku 5.5, Fable 5.1, and the earlier Sonnet 5 and Opus 5). Haiku 4.5 takes no effort
+  at all, so none is sent and none is offered. Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2 and Fable
+  5.1 also request adaptive thinking.
 - **Retired model ids do not resolve**, and a model id belongs to the provider that
   offers it: naming a DeepSeek id with `provider = "openai"` is a request the
   provider refuses rather than a quiet substitution.

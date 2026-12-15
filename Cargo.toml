@@ -4,6 +4,7 @@ members = [
     "crates/nanus-kernel",
     "crates/nanus-domain",
     "crates/nanus-ports",
+    "crates/nanus-http3",
     "crates/nanus-adapter-deepseek",
     "crates/nanus-adapter-openai",
     "crates/nanus-adapter-anthropic",
@@ -38,6 +39,7 @@ categories = ["command-line-utilities", "development-tools", "development-tools:
 nanus-kernel = { path = "crates/nanus-kernel" }
 nanus-domain = { path = "crates/nanus-domain" }
 nanus-ports = { path = "crates/nanus-ports" }
+nanus-http3 = { path = "crates/nanus-http3" }
 nanus-adapter-deepseek = { path = "crates/nanus-adapter-deepseek" }
 nanus-adapter-openai = { path = "crates/nanus-adapter-openai" }
 nanus-adapter-anthropic = { path = "crates/nanus-adapter-anthropic" }
@@ -92,6 +94,29 @@ reqwest = { version = "0.13", default-features = false, features = [
     "charset",
     "stream",
     "system-proxy",
+] }
+
+# HTTP/3 over QUIC, kept in `nanus-http3` so stable builds do not depend on reqwest's
+# unstable `http3` cfg flag and non-network crates stay free of QUIC/TLS dependencies.
+bytes = "1"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "std",
+    "tls12",
+    "aws_lc_rs",
+] }
+rustls-platform-verifier = "0.7"
+rustls-pki-types = "1"
+url = "2"
+rcgen = { version = "0.13", default-features = false, features = [
+    "crypto",
+    "aws_lc_rs",
 ] }
 
 # CLI and terminal. The ratatui facade re-exports crossterm, so a direct crossterm

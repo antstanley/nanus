@@ -81,10 +81,14 @@ pub const INCEPTION_API_KEY_ENV: &str = "INCEPTION_API_KEY";
 /// against `gpt-5.6-sol` can still cycle back to it, and removing an offered id would strand
 /// exactly the runs that predate the update. The ids `OpenAI`'s deprecations page lists as shut
 /// down (`gpt-5.3-codex`, `gpt-5-mini`, `gpt-5-codex`) are gone.
-static OPENAI_MODELS: [&str; 6] = [
+static OPENAI_MODELS: [&str; 10] = [
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+    "gpt-6.2-astra",
     "gpt-6-astra",
     "gpt-6.1-sol",
-    "gpt-6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -93,9 +97,15 @@ static OPENAI_MODELS: [&str; 6] = [
 /// The models offered for z.ai, in cycling order.
 ///
 /// The default is the first, which is the same rule the composition's plan follows: z.ai's
-/// plans resolve to `glm-5.3-flashx`, and a plan whose default model the agent did not offer
+/// plans resolve to `glm-5.4`, and a plan whose default model the agent did not offer
 /// would put a client on a model it could cycle away from and never back to.
-static ZAI_MODELS: [&str; 4] = ["glm-5.3-flashx", "glm-5.3-flash", "glm-5.3", "glm-5.2"];
+static ZAI_MODELS: [&str; 5] = [
+    "glm-5.4",
+    "glm-5.3-flashx",
+    "glm-5.3-flash",
+    "glm-5.3",
+    "glm-5.2",
+];
 
 /// One `OpenAI`-compatible vendor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -375,6 +385,12 @@ pub struct OpenAiConfig {
     response_limits: Option<nanus_ports::ResponseLimits>,
     /// How long a connection and a silence may last; see [`nanus_ports::HttpTimeouts`].
     timeouts: nanus_ports::HttpTimeouts,
+    /// Which HTTP transport version outbound requests use.
+    http_version: nanus_ports::HttpVersion,
+    /// Optional DER-encoded root certificates for HTTP/3 TLS verification (private CAs / tests).
+    http3_root_certificates: Vec<Vec<u8>>,
+    /// Optional DNS override for HTTP/3 connections (host, socket address).
+    http3_resolve: Option<(String, std::net::SocketAddr)>,
     function_strictness: Option<bool>,
     stateless_responses: bool,
     instruction_revisions: bool,
@@ -409,6 +425,12 @@ impl core::fmt::Debug for OpenAiConfig {
             .field("temperature", &self.temperature)
             .field("response_limits", &self.response_limits)
             .field("timeouts", &self.timeouts)
+            .field("http_version", &self.http_version)
+            .field(
+                "http3_root_certificates",
+                &self.http3_root_certificates.len(),
+            )
+            .field("http3_resolve", &self.http3_resolve)
             .field("function_strictness", &self.function_strictness)
             .field("stateless_responses", &self.stateless_responses)
             .field("instruction_revisions", &self.instruction_revisions)
@@ -471,6 +493,41 @@ impl OpenAiConfig {
         self.timeouts
     }
 
+    /// Selects the HTTP transport version policy (`auto`, `http3`, or `http3_only`).
+    pub const fn set_http_version(&mut self, version: nanus_ports::HttpVersion) {
+        self.http_version = version;
+    }
+
+    /// The HTTP transport version policy: [`nanus_ports::HttpVersion::Auto`] unless chosen.
+    #[must_use]
+    pub const fn http_version(&self) -> nanus_ports::HttpVersion {
+        self.http_version
+    }
+
+    /// Configures custom DER-encoded root certificates for HTTP/3 TLS verification.
+    pub fn set_http3_root_certificates(&mut self, certs_der: Vec<Vec<u8>>) {
+        self.http3_root_certificates = certs_der;
+    }
+
+    /// Custom DER-encoded root certificates for HTTP/3, if any.
+    #[must_use]
+    pub fn http3_root_certificates(&self) -> &[Vec<u8>] {
+        &self.http3_root_certificates
+    }
+
+    /// Overrides DNS resolution for HTTP/3 connections to `host`.
+    pub fn set_http3_resolve(&mut self, host: impl Into<String>, addr: std::net::SocketAddr) {
+        self.http3_resolve = Some((host.into(), addr));
+    }
+
+    /// Configured HTTP/3 DNS override, if any.
+    #[must_use]
+    pub fn http3_resolve(&self) -> Option<(&str, std::net::SocketAddr)> {
+        self.http3_resolve
+            .as_ref()
+            .map(|(host, addr)| (host.as_str(), *addr))
+    }
+
     /// Selects generic transport/decoder budgets before any request is dispatched.
     pub fn set_response_limits(&mut self, limits: nanus_ports::ResponseLimits) {
         self.response_limits = Some(limits);
@@ -498,6 +555,9 @@ impl OpenAiConfig {
             temperature: None,
             response_limits: None,
             timeouts: nanus_ports::HttpTimeouts::default(),
+            http_version: nanus_ports::HttpVersion::default(),
+            http3_root_certificates: Vec::new(),
+            http3_resolve: None,
             function_strictness: None,
             stateless_responses: false,
             instruction_revisions: false,
@@ -1209,7 +1269,8 @@ pub const fn effort_spelling(effort: ReasoningEffort) -> &'static str {
     effort.as_str()
 }
 
-/// The effort steps `OpenAI`'s `gpt-5.6` family and `gpt-6-luna` take: `none` through `max`.
+/// The effort steps `OpenAI`'s `gpt-5.6` family, `gpt-6.1-terra` and `gpt-6-luna` take:
+/// `none` through `max`.
 const OPENAI_FULL: &[ReasoningEffort] = &[
     ReasoningEffort::None,
     ReasoningEffort::Low,
@@ -1219,7 +1280,7 @@ const OPENAI_FULL: &[ReasoningEffort] = &[
     ReasoningEffort::Max,
 ];
 
-/// The steps a model takes that has no `none`: `gpt-6-astra` and `gpt-6.1-sol`.
+/// The steps a model takes that has no `none`: the `gpt-6` Astra and Sol variants.
 const OPENAI_NO_NONE: &[ReasoningEffort] = &[
     ReasoningEffort::Low,
     ReasoningEffort::Medium,
@@ -1252,8 +1313,12 @@ const OPENAI_LEGACY: &[ReasoningEffort] = &[
 #[must_use]
 pub fn openai_effort_levels(model: &str) -> &'static [ReasoningEffort] {
     match model {
-        "gpt-6-astra" | "gpt-6.1-sol" => OPENAI_NO_NONE,
-        "gpt-6-luna" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => OPENAI_FULL,
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.2-sol" | "gpt-6.1-sol" => {
+            OPENAI_NO_NONE
+        }
+        "gpt-6.1-terra" | "gpt-6-luna" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => {
+            OPENAI_FULL
+        }
         "gpt-5.3-codex" => OPENAI_CODEX,
         _ => OPENAI_LEGACY,
     }
@@ -1261,8 +1326,8 @@ pub fn openai_effort_levels(model: &str) -> &'static [ReasoningEffort] {
 
 /// The documented effort steps for one z.ai model.
 ///
-/// The GLM-5.3 family can no longer turn thinking off — sending a disabled switch is an error —
-/// so its list starts at `low`; GLM-5.2 keeps the whole scale, `none` included.
+/// GLM-5.4 and the GLM-5.3 family can no longer turn thinking off — sending a disabled switch is
+/// an error — so their list starts at `low`; GLM-5.2 keeps the whole scale, `none` included.
 #[must_use]
 pub fn zai_effort_levels(model: &str) -> &'static [ReasoningEffort] {
     match model {
@@ -1324,6 +1389,10 @@ mod tests {
             "gpt-5.10-sol",
             "gpt-6-astra",
             "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "gpt-6-luna",
             "gpt-7",
             "gpt-10-pro",
@@ -1398,9 +1467,13 @@ mod tests {
         assert_eq!(
             Vendor::OpenAi.models(),
             [
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna",
+                "gpt-6.2-astra",
                 "gpt-6-astra",
                 "gpt-6.1-sol",
-                "gpt-6-luna",
                 "gpt-5.6-sol",
                 "gpt-5.6-terra",
                 "gpt-5.6-luna",
@@ -1408,7 +1481,13 @@ mod tests {
         );
         assert_eq!(
             Vendor::Zai.models(),
-            ["glm-5.3-flashx", "glm-5.3-flash", "glm-5.3", "glm-5.2"]
+            [
+                "glm-5.4",
+                "glm-5.3-flashx",
+                "glm-5.3-flash",
+                "glm-5.3",
+                "glm-5.2",
+            ]
         );
         // Only chat models are offered; the editor, voice and decision models serve other
         // endpoints or arrangements and would be refused if a client selected them here.
@@ -1433,8 +1512,9 @@ mod tests {
         // a cycle, without becoming what a configuration that names nothing gets.
         assert_eq!(
             Vendor::OpenAi.models().first().copied(),
-            Some("gpt-6-astra")
+            Some("gpt-6.3-astra")
         );
+        assert_eq!(Vendor::Zai.models().first().copied(), Some("glm-5.4"));
     }
 
     /// The budget sent is capped at the provider's documented ceiling, because a
@@ -1465,28 +1545,29 @@ mod tests {
     /// model on an endpoint with evidence has one above the vendor's fallback.
     #[test]
     fn an_unset_budget_follows_the_documented_ceiling_of_the_model_asked() {
-        let mut zai = OpenAiConfig::new(Vendor::Zai, "glm-5.3", "key");
+        let mut zai = OpenAiConfig::new(Vendor::Zai, "glm-5.4", "key");
         assert_eq!(zai.max_tokens(), 98_304);
         zai.use_model_output_ceiling();
         assert_eq!(zai.max_tokens(), 131_072);
+        assert_eq!(zai.effective_max_tokens_for("glm-5.3"), 131_072);
         assert_eq!(zai.effective_max_tokens_for("glm-5.2"), 131_072);
         assert_eq!(zai.effective_max_tokens_for("glm-next"), 98_304);
         // The Coding Plan's exact models share the API's limits; a gateway inherits nothing.
         let mut coding =
-            OpenAiConfig::with_base_url(Vendor::Zai, "glm-5.3", "key", ZAI_CODING_BASE_URL);
+            OpenAiConfig::with_base_url(Vendor::Zai, "glm-5.4", "key", ZAI_CODING_BASE_URL);
         coding.use_model_output_ceiling();
         assert_eq!(coding.effective_max_tokens(), 131_072);
         assert_eq!(
-            coding.capabilities("glm-5.3").context_window_tokens,
+            coding.capabilities("glm-5.4").context_window_tokens,
             Some(1_000_000)
         );
         assert_eq!(
-            coding.capabilities("glm-5.3").image_input,
+            coding.capabilities("glm-5.4").image_input,
             nanus_ports::ImageInputSupport::Unknown,
             "the limits are shared, the image evidence is not"
         );
         assert_eq!(coding.effective_max_tokens_for("glm-next"), 98_304);
-        let mut gateway = OpenAiConfig::with_base_url(Vendor::Zai, "glm-5.3", "key", "http://x");
+        let mut gateway = OpenAiConfig::with_base_url(Vendor::Zai, "glm-5.4", "key", "http://x");
         gateway.use_model_output_ceiling();
         assert_eq!(gateway.effective_max_tokens(), 98_304);
         // A configured budget wins below the ceiling and is capped above it.
@@ -1495,7 +1576,7 @@ mod tests {
         assert!(zai.set_max_tokens(200_000).is_ok());
         assert_eq!(zai.effective_max_tokens_for("glm-5.2"), 131_072);
 
-        let mut openai = OpenAiConfig::new(Vendor::OpenAi, "gpt-6-astra", "key");
+        let mut openai = OpenAiConfig::new(Vendor::OpenAi, "gpt-6.3-astra", "key");
         openai.use_model_output_ceiling();
         assert_eq!(openai.effective_max_tokens(), 128_000);
 
@@ -1516,6 +1597,41 @@ mod tests {
             gateway.capabilities("mercury-3"),
             nanus_ports::ModelCapabilities::default()
         );
+    }
+
+    #[test]
+    fn latest_openai_models_report_documented_limits_and_responses_image_support() {
+        let openai = OpenAiConfig::new(Vendor::OpenAi, "gpt-6.3-astra", "key");
+        let mut chat = OpenAiConfig::new(Vendor::OpenAi, "gpt-6.3-astra", "key");
+        chat.set_protocol_preference(ProtocolPreference::Exact(Protocol::ChatCompletions))
+            .expect("exact chat");
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+        ] {
+            let caps = openai.capabilities(model);
+            assert_eq!(caps.context_window_tokens, Some(1_050_000), "{model}");
+            assert_eq!(caps.max_input_tokens, Some(922_000), "{model}");
+            assert_eq!(caps.max_output_tokens, Some(128_000), "{model}");
+            assert_eq!(
+                caps.image_input,
+                nanus_ports::ImageInputSupport::Supported,
+                "{model}"
+            );
+            assert_eq!(
+                caps.require_image_profile(model).unwrap().model(),
+                model,
+                "{model}"
+            );
+            // Chat Completions inherits no Responses image support.
+            assert_eq!(
+                chat.capabilities(model).image_input,
+                nanus_ports::ImageInputSupport::Unknown,
+                "{model}"
+            );
+        }
     }
 
     /// Each vendor's ceiling field is its own, and none accepts another's.
@@ -1560,22 +1676,29 @@ mod tests {
                 ReasoningEffort::Max,
             ]
         );
-        // The flagship has no `none` of its own.
-        assert!(
-            !Vendor::OpenAi
-                .effort_levels("gpt-6-astra")
-                .contains(&ReasoningEffort::None)
-        );
-        assert!(
-            !Vendor::OpenAi
-                .effort_levels("gpt-6.1-sol")
-                .contains(&ReasoningEffort::None)
-        );
-        assert!(
-            Vendor::OpenAi
-                .effort_levels("gpt-6-luna")
-                .contains(&ReasoningEffort::None)
-        );
+        // The Astra and Sol flagships have no `none` of their own.
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-6-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+        ] {
+            assert!(
+                !Vendor::OpenAi
+                    .effort_levels(model)
+                    .contains(&ReasoningEffort::None),
+                "{model}"
+            );
+        }
+        for model in ["gpt-6.1-terra", "gpt-6-luna"] {
+            assert!(
+                Vendor::OpenAi
+                    .effort_levels(model)
+                    .contains(&ReasoningEffort::None),
+                "{model}"
+            );
+        }
         // The previous generation stops at `high`.
         assert!(
             !Vendor::OpenAi
@@ -1583,12 +1706,16 @@ mod tests {
                 .contains(&ReasoningEffort::XHigh)
         );
 
-        // z.ai's GLM-5.3 models cannot turn thinking off, so `none` is not offered; GLM-5.2 can.
-        assert!(
-            !Vendor::Zai
-                .effort_levels("glm-5.3-flashx")
-                .contains(&ReasoningEffort::None)
-        );
+        // z.ai's GLM-5.4 and GLM-5.3 models cannot turn thinking off, so `none` is not offered;
+        // GLM-5.2 can.
+        for model in ["glm-5.4", "glm-5.3-flashx"] {
+            assert!(
+                !Vendor::Zai
+                    .effort_levels(model)
+                    .contains(&ReasoningEffort::None),
+                "{model}"
+            );
+        }
         assert!(
             Vendor::Zai
                 .effort_levels("glm-5.2")

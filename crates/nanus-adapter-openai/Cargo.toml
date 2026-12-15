@@ -18,6 +18,7 @@ test-endpoint = []
 
 [dependencies]
 nanus-domain = { workspace = true }
+nanus-http3 = { workspace = true }
 nanus-ports = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
@@ -30,6 +31,7 @@ blake3 = { workspace = true }
 
 [dev-dependencies]
 nanus-bundle = { path = "../nanus-bundle", default-features = false }
+nanus-http3 = { workspace = true, features = ["test-server"] }
 tempfile = { workspace = true }
 base64 = { workspace = true }
 nanus-adapter-store = { workspace = true }

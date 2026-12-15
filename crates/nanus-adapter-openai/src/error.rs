@@ -104,6 +104,14 @@ impl OpenAiError {
         }
     }
 
+    /// Builds an [`OpenAiError::Transport`] from a rendered message (such as an HTTP/3 failure).
+    pub(crate) fn transport_message(message: String, host: &str) -> Self {
+        Self::Transport {
+            host: host.to_owned(),
+            message,
+        }
+    }
+
     /// Builds an [`OpenAiError::Status`] for a built-in vendor.
     #[cfg(test)]
     pub(crate) const fn status(vendor: Vendor, status: u16, body: String) -> Self {

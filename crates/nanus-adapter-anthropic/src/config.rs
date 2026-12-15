@@ -17,6 +17,21 @@ pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
 /// The environment variable the API key is read from.
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 
+/// Whether `model` is one of the current-generation adaptive models with documented 1M context,
+/// 128K output, adaptive thinking, exact tool-calling metadata and managed-context support.
+///
+/// Checked 2026-12-15 against <https://platform.claude.com/docs/en/models/overview>.
+pub fn is_adaptive_model(model: &str) -> bool {
+    matches!(
+        model,
+        "claude-opus-5-5"
+            | "claude-sonnet-5-5"
+            | "claude-haiku-5-5"
+            | "claude-fable-5-2"
+            | "claude-fable-5-1"
+    )
+}
+
 /// The effort steps the models this build offers take, in increasing order.
 ///
 /// Anthropic's `output_config.effort` parameter is only accepted by the 5-series models here;
@@ -24,16 +39,16 @@ pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 /// sends no `output_config` for them.
 #[must_use]
 pub fn effort_levels(model: &str) -> &'static [ReasoningEffort] {
-    match model {
-        "claude-sonnet-5" | "claude-opus-5" | "claude-sonnet-5-5" | "claude-opus-5-5"
-        | "claude-fable-5-1" => &[
+    if is_adaptive_model(model) || matches!(model, "claude-sonnet-5" | "claude-opus-5") {
+        &[
             ReasoningEffort::Low,
             ReasoningEffort::Medium,
             ReasoningEffort::High,
             ReasoningEffort::XHigh,
             ReasoningEffort::Max,
-        ],
-        _ => &[],
+        ]
+    } else {
+        &[]
     }
 }
 
@@ -44,16 +59,16 @@ pub fn effort_levels(model: &str) -> &'static [ReasoningEffort] {
 /// not accept.
 #[must_use]
 pub fn effort_spelling(model: &str, effort: ReasoningEffort) -> Option<&'static str> {
-    match model {
-        "claude-sonnet-5" | "claude-opus-5" | "claude-sonnet-5-5" | "claude-opus-5-5"
-        | "claude-fable-5-1" => Some(match effort {
+    if is_adaptive_model(model) || matches!(model, "claude-sonnet-5" | "claude-opus-5") {
+        Some(match effort {
             ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
             ReasoningEffort::XHigh => "xhigh",
             ReasoningEffort::Max => "max",
-        }),
-        _ => None,
+        })
+    } else {
+        None
     }
 }
 
@@ -72,12 +87,16 @@ pub const API_VERSION: &str = "2023-06-01";
 /// pinned, so both forms name one immutable model.
 ///
 /// The current lineup comes first, so the fallback default is one of them, and the
-/// legacy-but-available 5-series models stay behind it rather than being dropped: a session
+/// legacy-but-available models stay behind it rather than being dropped: a session
 /// resumed against one can still cycle back to it. The dated Claude 4 snapshots are not
-/// offered: Anthropic's models overview no longer lists them.
-static MODELS: [&str; 6] = [
+/// offered: Anthropic's models overview no longer lists them. `claude-mythos-5-2` is
+/// deliberately omitted: access is restricted to vetted Cyber and Life Sciences Verification
+/// Programs rather than general API keys.
+static MODELS: [&str; 8] = [
     "claude-sonnet-5-5",
     "claude-opus-5-5",
+    "claude-fable-5-2",
+    "claude-haiku-5-5",
     "claude-fable-5-1",
     "claude-haiku-4-5-20251001",
     "claude-sonnet-5",
@@ -96,9 +115,10 @@ pub const MAX_OUTPUT_TOKENS: u32 = 64_000;
 /// Exact standard-output ceilings; legacy selections retain their existing clamp.
 #[must_use]
 pub fn model_max_output_tokens(model: &str) -> u32 {
-    match model {
-        "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-fable-5-1" => 128_000,
-        _ => MAX_OUTPUT_TOKENS,
+    if is_adaptive_model(model) {
+        128_000
+    } else {
+        MAX_OUTPUT_TOKENS
     }
 }
 
@@ -135,6 +155,12 @@ pub struct AnthropicConfig {
     response_limits: Option<nanus_ports::ResponseLimits>,
     /// How long a connection and a silence may last; see [`nanus_ports::HttpTimeouts`].
     timeouts: nanus_ports::HttpTimeouts,
+    /// Which HTTP transport version outbound requests use.
+    http_version: nanus_ports::HttpVersion,
+    /// Optional DER-encoded root certificates for HTTP/3 TLS verification (private CAs / tests).
+    http3_root_certificates: Vec<Vec<u8>>,
+    /// Optional DNS override for HTTP/3 connections (host, socket address).
+    http3_resolve: Option<(String, std::net::SocketAddr)>,
 }
 
 impl core::fmt::Debug for AnthropicConfig {
@@ -147,6 +173,12 @@ impl core::fmt::Debug for AnthropicConfig {
             .field("temperature", &self.temperature)
             .field("response_limits", &self.response_limits)
             .field("timeouts", &self.timeouts)
+            .field("http_version", &self.http_version)
+            .field(
+                "http3_root_certificates",
+                &self.http3_root_certificates.len(),
+            )
+            .field("http3_resolve", &self.http3_resolve)
             .finish()
     }
 }
@@ -162,6 +194,41 @@ impl AnthropicConfig {
     #[must_use]
     pub const fn timeouts(&self) -> nanus_ports::HttpTimeouts {
         self.timeouts
+    }
+
+    /// Selects the HTTP transport version policy (`auto`, `http3`, or `http3_only`).
+    pub const fn set_http_version(&mut self, version: nanus_ports::HttpVersion) {
+        self.http_version = version;
+    }
+
+    /// The HTTP transport version policy: [`nanus_ports::HttpVersion::Auto`] unless chosen.
+    #[must_use]
+    pub const fn http_version(&self) -> nanus_ports::HttpVersion {
+        self.http_version
+    }
+
+    /// Configures custom DER-encoded root certificates for HTTP/3 TLS verification.
+    pub fn set_http3_root_certificates(&mut self, certs_der: Vec<Vec<u8>>) {
+        self.http3_root_certificates = certs_der;
+    }
+
+    /// Custom DER-encoded root certificates for HTTP/3, if any.
+    #[must_use]
+    pub fn http3_root_certificates(&self) -> &[Vec<u8>] {
+        &self.http3_root_certificates
+    }
+
+    /// Overrides DNS resolution for HTTP/3 connections to `host`.
+    pub fn set_http3_resolve(&mut self, host: impl Into<String>, addr: std::net::SocketAddr) {
+        self.http3_resolve = Some((host.into(), addr));
+    }
+
+    /// Configured HTTP/3 DNS override, if any.
+    #[must_use]
+    pub fn http3_resolve(&self) -> Option<(&str, std::net::SocketAddr)> {
+        self.http3_resolve
+            .as_ref()
+            .map(|(host, addr)| (host.as_str(), *addr))
     }
 
     /// Selects generic transport/decoder budgets before any request is dispatched.
@@ -185,6 +252,9 @@ impl AnthropicConfig {
             temperature: None,
             response_limits: None,
             timeouts: nanus_ports::HttpTimeouts::default(),
+            http_version: nanus_ports::HttpVersion::default(),
+            http3_root_certificates: Vec::new(),
+            http3_resolve: None,
         }
     }
 
@@ -292,31 +362,36 @@ impl AnthropicConfig {
         if self.base_url.trim_end_matches('/') != DEFAULT_BASE_URL {
             return nanus_ports::ModelCapabilities::default();
         }
-        match model {
-            "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-fable-5-1" => {
-                nanus_ports::ModelCapabilities {
-                    // Pixel acceptance is per exact model and needs the live evidence in
-                    // `docs/vision-evidence.md`; Fable 5.1 has none, so it stays Unknown.
-                    image_input: if model == "claude-fable-5-1" {
-                        nanus_ports::ImageInputSupport::Unknown
-                    } else {
-                        nanus_ports::ImageInputSupport::Supported
-                    },
-                    image_profile: match model {
-                        "claude-opus-5-5" => Some(
-                            nanus_ports::capabilities::ImageProfile::AnthropicOpus55HighPatch28V1,
-                        ),
-                        "claude-sonnet-5-5" => Some(
-                            nanus_ports::capabilities::ImageProfile::AnthropicSonnet55HighPatch28V1,
-                        ),
-                        _ => None,
-                    },
-                    context_window_tokens: Some(1_000_000),
-                    max_input_tokens: Some(1_000_000),
-                    max_output_tokens: Some(model_max_output_tokens(model)),
+        if is_adaptive_model(model) {
+            let image_profile = match model {
+                "claude-opus-5-5" => {
+                    Some(nanus_ports::capabilities::ImageProfile::AnthropicOpus55HighPatch28V1)
                 }
+                "claude-sonnet-5-5" => {
+                    Some(nanus_ports::capabilities::ImageProfile::AnthropicSonnet55HighPatch28V1)
+                }
+                "claude-fable-5-2" => {
+                    Some(nanus_ports::capabilities::ImageProfile::AnthropicFable52HighPatch28V1)
+                }
+                "claude-haiku-5-5" => {
+                    Some(nanus_ports::capabilities::ImageProfile::AnthropicHaiku55HighPatch28V1)
+                }
+                _ => None,
+            };
+            let image_input = if image_profile.is_some() {
+                nanus_ports::ImageInputSupport::Supported
+            } else {
+                nanus_ports::ImageInputSupport::Unknown
+            };
+            nanus_ports::ModelCapabilities {
+                image_input,
+                image_profile,
+                context_window_tokens: Some(1_000_000),
+                max_input_tokens: Some(1_000_000),
+                max_output_tokens: Some(model_max_output_tokens(model)),
             }
-            _ => nanus_ports::ModelCapabilities::default(),
+        } else {
+            nanus_ports::ModelCapabilities::default()
         }
     }
 
@@ -402,6 +477,8 @@ mod tests {
             [
                 "claude-sonnet-5-5",
                 "claude-opus-5-5",
+                "claude-fable-5-2",
+                "claude-haiku-5-5",
                 "claude-fable-5-1",
                 "claude-haiku-4-5-20251001",
                 "claude-sonnet-5",
@@ -462,12 +539,27 @@ mod tests {
     }
     #[test]
     fn each_five_point_five_model_has_its_own_standard_output_ceiling() {
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"] {
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+        ] {
             let mut config = AnthropicConfig::new(model, "fixture-key");
             config.set_max_tokens(128_000).unwrap();
             assert_eq!(config.effective_max_tokens(), 128_000);
             assert_eq!(model_max_output_tokens(model), 128_000);
             assert!(effort_levels(model).contains(&ReasoningEffort::Max));
+            let caps = config.capabilities(model);
+            assert_eq!(caps.context_window_tokens, Some(1_000_000));
+            assert_eq!(caps.max_output_tokens, Some(128_000));
+            let expected_image = if model == "claude-fable-5-1" {
+                nanus_ports::ImageInputSupport::Unknown
+            } else {
+                nanus_ports::ImageInputSupport::Supported
+            };
+            assert_eq!(caps.image_input, expected_image, "{model}");
         }
         assert_eq!(model_max_output_tokens("claude-haiku-4-5-20251001"), 64_000);
     }
