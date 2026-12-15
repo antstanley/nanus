@@ -642,7 +642,13 @@ fn a_kept_turn_with_only_unadmitted_replay_is_refused_rather_than_dropped() {
 #[test]
 fn only_the_official_endpoint_and_adaptive_models_are_supported() {
     let official = llm();
-    for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"] {
+    for model in [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+    ] {
         assert_eq!(
             official.managed_support(model),
             ManagedSupport::Supported {

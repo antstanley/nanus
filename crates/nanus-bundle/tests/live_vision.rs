@@ -229,6 +229,18 @@ async fn claude_sonnet_5_5_reads_a_tool_result_image_and_follows_the_call() {
     anthropic("claude-sonnet-5-5").await;
 }
 
+#[tokio::test]
+#[ignore = "live: spends API credit"]
+async fn claude_fable_5_2_reads_a_tool_result_image_and_follows_the_call() {
+    anthropic("claude-fable-5-2").await;
+}
+
+#[tokio::test]
+#[ignore = "live: spends API credit"]
+async fn claude_haiku_5_5_reads_a_tool_result_image_and_follows_the_call() {
+    anthropic("claude-haiku-5-5").await;
+}
+
 async fn openai(model: &str) {
     let api_key = key("openai").await;
     let llm = nanus_adapter_openai::OpenAiLlm::new(nanus_adapter_openai::OpenAiConfig::new(
@@ -292,6 +304,30 @@ async fn gpt_5_6_terra_reads_a_tool_result_image_and_follows_the_call() {
 #[ignore = "live: spends API credit"]
 async fn gpt_5_6_luna_reads_a_tool_result_image_and_follows_the_call() {
     openai("gpt-5.6-luna").await;
+}
+
+#[tokio::test]
+#[ignore = "live: spends API credit"]
+async fn gpt_6_3_astra_reads_a_tool_result_image_and_follows_the_call() {
+    openai("gpt-6.3-astra").await;
+}
+
+#[tokio::test]
+#[ignore = "live: spends API credit"]
+async fn gpt_6_2_astra_reads_a_tool_result_image_and_follows_the_call() {
+    openai("gpt-6.2-astra").await;
+}
+
+#[tokio::test]
+#[ignore = "live: spends API credit"]
+async fn gpt_6_2_sol_reads_a_tool_result_image_and_follows_the_call() {
+    openai("gpt-6.2-sol").await;
+}
+
+#[tokio::test]
+#[ignore = "live: spends API credit"]
+async fn gpt_6_1_terra_reads_a_tool_result_image_and_follows_the_call() {
+    openai("gpt-6.1-terra").await;
 }
 
 /// Posts `body` as a stream to the `ChatGPT` backend, which only answers streams, and returns the
@@ -402,6 +438,61 @@ async fn chatgpt_gpt_5_6_terra_reads_a_tool_result_image_and_follows_the_call() 
 #[ignore = "live: spends subscription quota"]
 async fn chatgpt_gpt_5_6_luna_reads_a_tool_result_image_and_follows_the_call() {
     chatgpt_subscription("gpt-5.6-luna").await;
+}
+
+#[tokio::test]
+#[ignore = "live: spends subscription quota"]
+async fn chatgpt_gpt_6_3_astra_reads_a_tool_result_image_and_follows_the_call() {
+    chatgpt_subscription("gpt-6.3-astra").await;
+}
+
+#[tokio::test]
+#[ignore = "live: spends subscription quota"]
+async fn chatgpt_gpt_6_2_astra_reads_a_tool_result_image_and_follows_the_call() {
+    chatgpt_subscription("gpt-6.2-astra").await;
+}
+
+#[tokio::test]
+#[ignore = "live: spends subscription quota"]
+async fn chatgpt_gpt_6_2_sol_reads_a_tool_result_image_and_follows_the_call() {
+    chatgpt_subscription("gpt-6.2-sol").await;
+}
+
+#[tokio::test]
+#[ignore = "live: spends subscription quota"]
+async fn chatgpt_gpt_6_1_terra_reads_a_tool_result_image_and_follows_the_call() {
+    chatgpt_subscription("gpt-6.1-terra").await;
+}
+
+/// `glm-5.4` on z.ai's API endpoint, through the adapter's own chat-completions encoding. The
+/// Coding Plan is a different endpoint and has no evidence here.
+async fn zai(model: &str) {
+    let api_key = key("zai").await;
+    let llm = nanus_adapter_openai::OpenAiLlm::new(nanus_adapter_openai::OpenAiConfig::new(
+        nanus_adapter_openai::Vendor::Zai,
+        model,
+        api_key.clone(),
+    ))
+    .unwrap();
+    let url = llm.endpoint();
+    assert!(url.starts_with(nanus_adapter_openai::ZAI_BASE_URL), "{url}");
+    let headers = [("authorization", format!("Bearer {api_key}"))];
+    for (media, bytes) in formats() {
+        let first = session(media, &bytes, model);
+        let body = llm.encode(&ChatRequest::new(model, first.derive_messages()));
+        let answer = post(&url, &headers, body).await;
+        assert_shape(&answer, model, media);
+        let second = follow_up(first, &answer, model);
+        let body = llm.encode(&ChatRequest::new(model, second.derive_messages()));
+        let reference = post(&url, &headers, body).await;
+        assert_reference(&reference, model, media);
+    }
+}
+
+#[tokio::test]
+#[ignore = "live: spends API credit"]
+async fn glm_5_4_reads_a_tool_result_image_and_follows_the_call() {
+    zai("glm-5.4").await;
 }
 
 /// `deepseek-flash` on the chat-completions endpoint, through the adapter's own encoding.

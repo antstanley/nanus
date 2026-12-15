@@ -174,10 +174,7 @@ pub fn encode_canonical(config: &AnthropicConfig, request: &ChatRequest) -> (Val
         ),
     );
     body.insert("stream".to_owned(), json!(true));
-    if matches!(
-        request.model.as_str(),
-        "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-fable-5-1"
-    ) {
+    if crate::config::is_adaptive_model(request.model.as_str()) {
         body.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
     }
     if let Some(system) = canonical_system(&request.messages) {
@@ -1757,7 +1754,12 @@ mod tests {
     }
     #[test]
     fn signed_empty_thinking_survives_streaming_reload_and_unchanged_prefix_replay() {
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
             let config = AnthropicConfig::new(model, "fixture-key");
             let initial = ChatRequest::new(model, vec![Message::user("Inspect")]);
             let payload = build_request(&config, &initial);

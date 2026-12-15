@@ -877,3 +877,50 @@ X-Custom-Tag = "contains-secret-word-value"
     assert!(!saved_toml.contains("sk-should-be-ignored"), "{saved_toml}");
     assert!(!saved_toml.contains("api_key"), "{saved_toml}");
 }
+
+#[test]
+fn http_version_defaults_to_auto_round_trips_and_rejects_unknown_spellings() {
+    use nanus_adapter_config::HttpVersion;
+
+    assert_eq!(NanusConfig::default().http_version, HttpVersion::Auto);
+    assert_eq!(HttpVersion::Auto.to_port(), nanus_ports::HttpVersion::Auto);
+    assert_eq!(
+        HttpVersion::Http3.to_port(),
+        nanus_ports::HttpVersion::Http3
+    );
+    assert_eq!(
+        HttpVersion::Http3Only.to_port(),
+        nanus_ports::HttpVersion::Http3Only
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("http3.toml");
+    std::fs::write(
+        &path,
+        r#"
+http_version = "http3"
+
+[providers.edge]
+type = "openai-chat-completions"
+base_url = "https://edge.example/v1"
+model = "edge-model"
+http_version = "http3_only"
+"#,
+    )
+    .expect("seed");
+    let loaded = NanusConfig::load(Some(&path)).expect("load");
+    assert_eq!(loaded.http_version, HttpVersion::Http3);
+    assert_eq!(
+        loaded.providers["edge"].http_version,
+        Some(HttpVersion::Http3Only)
+    );
+
+    let saved = dir.path().join("saved.toml");
+    loaded.save_to(&saved).expect("save");
+    assert_eq!(NanusConfig::load(Some(&saved)).expect("reload"), loaded);
+
+    // Negative space: unknown spellings are refused at load time rather than silently defaulted.
+    let bad = dir.path().join("bad-http.toml");
+    std::fs::write(&bad, "http_version = \"quic\"\n").expect("seed bad");
+    assert!(NanusConfig::load(Some(&bad)).is_err());
+}

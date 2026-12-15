@@ -188,6 +188,52 @@ impl core::fmt::Display for TuiTheme {
 /// The default tokens `read_video` may spend on analysis over one agent's life.
 pub const DEFAULT_VIDEO_ANALYSIS_BUDGET: u64 = 200_000;
 
+/// Which HTTP transport version outbound model requests use.
+///
+/// Mirrors [`nanus_ports::HttpVersion`] in serde-able configuration form; [`to_port`](Self::to_port)
+/// converts to the boundary enum so spellings cannot drift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpVersion {
+    /// Automatic: HTTP/1.1 or HTTP/2 initially, upgrading same-origin `https://` endpoints on
+    /// `Alt-Svc: h3` with pre-dispatch fallback.
+    #[default]
+    Auto,
+    /// Prefer HTTP/3 over QUIC immediately on `https://` endpoints, falling back to HTTP/2 or
+    /// HTTP/1.1 if the QUIC/HTTP/3 handshake fails before sending.
+    Http3,
+    /// Require HTTP/3 over QUIC exclusively; refuse non-`https://` endpoints and never fall back.
+    Http3Only,
+}
+
+impl HttpVersion {
+    /// Returns the configuration spelling of this HTTP transport policy.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Http3 => "http3",
+            Self::Http3Only => "http3_only",
+        }
+    }
+
+    /// Converts to the port vocabulary the model adapters consume.
+    #[must_use]
+    pub const fn to_port(self) -> nanus_ports::HttpVersion {
+        match self {
+            Self::Auto => nanus_ports::HttpVersion::Auto,
+            Self::Http3 => nanus_ports::HttpVersion::Http3,
+            Self::Http3Only => nanus_ports::HttpVersion::Http3Only,
+        }
+    }
+}
+
+impl core::fmt::Display for HttpVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The protocol kind a named user-defined provider (`[providers.<name>]`) speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CustomProviderKind {
@@ -256,6 +302,9 @@ pub struct CustomProviderConfig {
     /// Static non-credential HTTP headers added to every request for this instance.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Optional per-instance HTTP transport policy (`auto`, `http3`, or `http3_only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_version: Option<HttpVersion>,
 }
 
 impl core::fmt::Debug for CustomProviderConfig {
@@ -271,6 +320,7 @@ impl core::fmt::Debug for CustomProviderConfig {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("stream_usage", &self.stream_usage)
             .field("headers", &header_names)
+            .field("http_version", &self.http_version)
             .finish()
     }
 }
@@ -307,6 +357,11 @@ pub struct NanusConfig {
     /// For a proxy, a gateway, or a plan the provider documents but this build does
     /// not know by name. Absent means the plan's own endpoint.
     pub base_url: Option<String>,
+    /// Which HTTP transport version outbound model requests use (`auto`, `http3`, `http3_only`).
+    ///
+    /// Defaults to `auto` (HTTP/1.1 or HTTP/2 with same-origin `Alt-Svc: h3` upgrade and
+    /// pre-dispatch fallback).
+    pub http_version: HttpVersion,
     /// The model id to send requests to, when the file names one.
     ///
     /// Absent means the provider's (or the plan's) default model.
@@ -493,6 +548,7 @@ impl Default for NanusConfig {
             provider: None,
             plan: None,
             base_url: None,
+            http_version: HttpVersion::default(),
             model: None,
             max_tokens: None,
             reasoning_effort: None,

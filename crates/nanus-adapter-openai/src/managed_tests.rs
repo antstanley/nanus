@@ -601,24 +601,26 @@ fn an_exact_chat_preference_is_supported_only_where_tools_are_not_refused() {
         }
     );
     assert!(prepare(&chat, managed(with_model("gpt-5.6-sol"))).is_ok());
-    // The flagship's chat wire refuses function tools, so a managed session cannot run there.
-    assert_eq!(
-        chat.managed_support("gpt-6-astra"),
-        ManagedSupport::Unsupported
-    );
+    // The flagships' chat wire refuses function tools, so a managed session cannot run there.
+    for model in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-astra"] {
+        assert_eq!(chat.managed_support(model), ManagedSupport::Unsupported);
+    }
     refused_by(&chat, with_model("gpt-6-astra"), "unsupported_mode");
 }
 
 #[test]
 fn zai_is_supported_on_its_api_models_only() {
     let api = zai();
-    assert_eq!(
-        api.managed_support("glm-5.3"),
-        ManagedSupport::Supported {
-            policy_version: 1,
-            layout_version: 3
-        }
-    );
+    for model in ["glm-5.4", "glm-5.3"] {
+        assert_eq!(
+            api.managed_support(model),
+            ManagedSupport::Supported {
+                policy_version: 1,
+                layout_version: 3
+            },
+            "{model}"
+        );
+    }
     assert_eq!(api.managed_support("glm-4.5"), ManagedSupport::Unsupported);
     let coding = OpenAiLlm::new(OpenAiConfig::with_base_url(
         Vendor::Zai,

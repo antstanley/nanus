@@ -187,12 +187,24 @@ fn http_client(timeouts: nanus_ports::HttpTimeouts) -> reqwest::Result<reqwest::
         .build()
 }
 
+fn http3_client(config: &OpenAiConfig) -> nanus_http3::Http3Client {
+    let mut client = nanus_http3::Http3Client::new(config.timeouts());
+    if !config.http3_root_certificates().is_empty() {
+        client = client.with_root_certificates(config.http3_root_certificates().to_vec());
+    }
+    if let Some((host, addr)) = config.http3_resolve() {
+        client = client.with_resolve(host, addr);
+    }
+    client
+}
+
 /// A chat-completions client for one `OpenAI`-compatible vendor.
 ///
-/// The client holds one `reqwest::Client` so connections are pooled across steps,
-/// which matters for an agent loop that issues a request per step.
+/// The client holds one `reqwest::Client` and one lazy `Http3Client` so connections are
+/// pooled across steps, which matters for an agent loop that issues a request per step.
 pub struct OpenAiLlm {
     client: reqwest::Client,
+    h3_client: nanus_http3::Http3Client,
     config: OpenAiConfig,
     /// Where each request's bearer comes from, when it is not the configuration's key.
     bearer: Option<std::rc::Rc<dyn BearerSource>>,
@@ -265,8 +277,10 @@ impl OpenAiLlm {
         }
         let client =
             http_client(config.timeouts()).map_err(|source| OpenAiError::client(&source))?;
+        let h3_client = http3_client(&config);
         Ok(Self {
             client,
+            h3_client,
             config,
             bearer: None,
             // The binary's end-to-end tests name their listener in the environment; see the feature's
@@ -521,6 +535,8 @@ impl OpenAiLlm {
     fn transport(&self, endpoint: &str, session: Option<String>) -> Transport {
         Transport {
             client: self.client.clone(),
+            h3_client: self.h3_client.clone(),
+            http_version: self.config.http_version(),
             endpoint: endpoint.to_owned(),
             api_key: self.config.api_key().to_owned(),
             account_id: self.config.account_id().map(str::to_owned),
@@ -541,6 +557,8 @@ impl OpenAiLlm {
 #[derive(Clone)]
 struct Transport {
     client: reqwest::Client,
+    h3_client: nanus_http3::Http3Client,
+    http_version: nanus_ports::HttpVersion,
     endpoint: String,
     api_key: String,
     account_id: Option<String>,
@@ -583,57 +601,166 @@ fn attach_extra_headers(
     Ok(request)
 }
 
+fn build_h3_headers(
+    token: &str,
+    account: Option<&str>,
+    session: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut headers = Vec::with_capacity(extra_headers.len().saturating_add(5));
+    headers.push(("accept".to_owned(), "text/event-stream".to_owned()));
+    headers.push(("content-type".to_owned(), "application/json".to_owned()));
+    if !token.trim().is_empty() {
+        headers.push(("authorization".to_owned(), format!("Bearer {token}")));
+    }
+    headers.extend(extra_headers.iter().cloned());
+    if let Some(account) = account {
+        headers.push(("chatgpt-account-id".to_owned(), account.to_owned()));
+    }
+    if let Some(session) = session {
+        headers.push(("session-id".to_owned(), session.to_owned()));
+    }
+    headers
+}
+
+async fn dispatch_classic(
+    transport: &Transport,
+    token: &str,
+    account: Option<&str>,
+    body: String,
+) -> Result<response::HttpResponse, String> {
+    let mut sent = transport
+        .client
+        .post(&transport.endpoint)
+        .header("accept", "text/event-stream")
+        .header("content-type", "application/json");
+    if !token.trim().is_empty() {
+        sent = sent.bearer_auth(token);
+    }
+    sent = attach_extra_headers(sent, &transport.extra_headers)?;
+    sent = sent.body(body);
+    if let Some(account) = account {
+        sent = sent.header("chatgpt-account-id", account);
+    }
+    if let Some(session) = transport.session.as_deref() {
+        sent = sent.header("session-id", session);
+    }
+    match sent.send().await {
+        Ok(response) => {
+            if transport.http_version == nanus_ports::HttpVersion::Auto {
+                // The peer goes with the advertisement: one that came through a proxy is not
+                // an invitation to go around it.
+                transport.h3_client.observe_alt_svc(
+                    &transport.endpoint,
+                    response.remote_addr(),
+                    response
+                        .headers()
+                        .get_all("alt-svc")
+                        .iter()
+                        .filter_map(|value| value.to_str().ok()),
+                );
+            }
+            Ok(response::HttpResponse::from_reqwest(
+                response,
+                transport.host.clone(),
+            ))
+        }
+        Err(source) => Err(OpenAiError::transport(&source, &transport.host).to_string()),
+    }
+}
+
+async fn dispatch_http(
+    transport: &Transport,
+    token: &str,
+    account: Option<&str>,
+    body: String,
+) -> Result<response::HttpResponse, String> {
+    match transport
+        .h3_client
+        .plan(transport.http_version, &transport.endpoint)
+    {
+        nanus_http3::DispatchPlan::Http3Only => {
+            let headers = build_h3_headers(
+                token,
+                account,
+                transport.session.as_deref(),
+                &transport.extra_headers,
+            );
+            transport
+                .h3_client
+                .post_stream(&transport.endpoint, &headers, body)
+                .await
+                .map(|resp| response::HttpResponse::from_http3(resp, transport.host.clone()))
+                .map_err(|err| {
+                    OpenAiError::transport_message(err.to_string(), &transport.host).to_string()
+                })
+        }
+        nanus_http3::DispatchPlan::Http3WithFallback { target_port } => {
+            let headers = build_h3_headers(
+                token,
+                account,
+                transport.session.as_deref(),
+                &transport.extra_headers,
+            );
+            match transport
+                .h3_client
+                .post_stream_to_port(&transport.endpoint, target_port, &headers, body.clone())
+                .await
+            {
+                Ok(resp) => Ok(response::HttpResponse::from_http3(
+                    resp,
+                    transport.host.clone(),
+                )),
+                Err(err) if err.is_before_dispatch() => {
+                    if let Some(origin) = nanus_http3::Origin::from_https_url(&transport.endpoint) {
+                        transport.h3_client.alt_svc_cache().mark_failed(&origin);
+                    }
+                    tracing::debug!(
+                        endpoint = %transport.endpoint,
+                        error = %err,
+                        "http/3 connect failed before dispatch; falling back to http/2 or http/1.1"
+                    );
+                    dispatch_classic(transport, token, account, body).await
+                }
+                Err(err) => Err(
+                    OpenAiError::transport_message(err.to_string(), &transport.host).to_string(),
+                ),
+            }
+        }
+        nanus_http3::DispatchPlan::Classic => {
+            dispatch_classic(transport, token, account, body).await
+        }
+    }
+}
+
 /// Sends exactly `body` over `transport` and decodes the answer with `decoder`.
 ///
 /// Building the request performs no I/O; nothing touches the network until the returned stream
 /// is polled.
 fn send(transport: Transport, body: String, decoder: Decoder) -> LlmStream {
-    let Transport {
-        client,
-        endpoint,
-        api_key,
-        account_id,
-        source,
-        host,
-        provider,
-        extra_headers,
-        limits,
-        session,
-    } = transport;
-    let transport_host = host.clone();
+    let provider = transport.provider.clone();
+    let limits = transport.limits;
     let response = async move {
         // The credential is settled here, as the request leaves, and not when the adapter was
         // built: a grant that has run out since is renewed first, and one that cannot be is the
         // turn's failure — without a request, which could only have been refused.
-        let (token, account) = match source {
+        let (token, account) = match transport.source.as_ref() {
             Some(source) => {
-                let bearer = source.bearer().await?;
+                let bearer = source
+                    .bearer()
+                    .await
+                    .map_err(|message| (message, String::new()))?;
                 let account = bearer.account_id().map(str::to_owned);
                 (bearer.expose().to_owned(), account)
             }
-            None => (api_key, account_id),
+            None => (transport.api_key.clone(), transport.account_id.clone()),
         };
-        let mut sent = client
-            .post(&endpoint)
-            .header("accept", "text/event-stream")
-            .header("content-type", "application/json");
-        if !token.trim().is_empty() {
-            sent = sent.bearer_auth(&token);
-        }
-        sent = attach_extra_headers(sent, &extra_headers)?;
-        sent = sent.body(body);
-        if let Some(account) = account {
-            sent = sent.header("chatgpt-account-id", account);
-        }
-        if let Some(session) = session {
-            sent = sent.header("session-id", session);
-        }
         // The bearer goes on with the response, because it is known only here and the
         // provider's own words are checked for it before they are passed on.
-        sent.send()
+        dispatch_http(&transport, &token, account.as_deref(), body)
             .await
-            .map(|response| (response, token))
-            .map_err(|source| OpenAiError::transport(&source, &transport_host).to_string())
+            .map(|response| (response, token.clone()))
+            .map_err(|message| (message, token))
     };
     let mut decoder = Some(decoder);
     Box::pin(
@@ -646,13 +773,15 @@ fn send(transport: Transport, body: String, decoder: Decoder) -> LlmStream {
                 // A provider's failure is passed on in its own words, and a gateway that
                 // echoes the request puts the bearer in them. It is taken out here, before
                 // the sentence reaches a terminal or the session log.
-                let body =
-                    response::decode(response, host.clone(), provider.clone(), decoder, limits)
-                        .map(move |event| nanus_ports::redact_failure(event, &secret));
+                let body = response::decode(response, provider.clone(), decoder, limits)
+                    .map(move |event| nanus_ports::redact_failure(event, &secret));
                 let announced: EventStream = Box::pin(head.chain(body));
                 announced
             }
-            Err(message) => error_stream_owned(message),
+            Err((message, secret)) => {
+                let redacted = nanus_ports::redact_failure(LlmEvent::Error(message), &secret);
+                Box::pin(futures::stream::iter(vec![redacted]))
+            }
         }),
     )
 }

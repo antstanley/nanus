@@ -86,6 +86,14 @@ impl DeepSeekError {
         }
     }
 
+    /// Builds a [`DeepSeekError::Transport`] from a rendered message (such as an HTTP/3 failure).
+    pub(crate) fn transport_message(message: String, host: &str) -> Self {
+        Self::Transport {
+            host: host.to_owned(),
+            message,
+        }
+    }
+
     /// Builds a [`DeepSeekError::Status`].
     pub(crate) fn status(status: u16, body: String) -> Self {
         Self::Status { status, body }

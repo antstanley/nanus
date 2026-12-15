@@ -1217,6 +1217,7 @@ fn build_custom_compatible(
         .set_provider_label(selection.provider_name())
         .map_err(|error| BundleError::config(error.to_string()))?;
     adapter.set_protocol(Protocol::ChatCompletions);
+    adapter.set_http_version(selection.http_version());
     adapter.set_stream_usage(selection.stream_usage());
     adapter
         .set_extra_headers(
@@ -1307,6 +1308,7 @@ fn build_deepseek(
 ) -> Result<DeepSeekLlm, BundleError> {
     let mut adapter =
         DeepSeekConfig::with_base_url(selection.model(), key.expose(), selection.endpoint());
+    adapter.set_http_version(selection.http_version());
     match config.max_tokens {
         Some(max_tokens) => adapter
             .set_max_tokens(max_tokens)
@@ -1350,6 +1352,7 @@ fn compatible_config(
 ) -> Result<OpenAiConfig, BundleError> {
     let mut adapter =
         OpenAiConfig::with_base_url(vendor, selection.model(), key, selection.endpoint());
+    adapter.set_http_version(selection.http_version());
     adapter.set_protocol(selection.protocol());
     // Stock tools have optional arguments, and `read`'s line and byte windows are mutually
     // exclusive. Responses normalizes an omitted strictness policy to make every field
@@ -1382,6 +1385,7 @@ fn build_anthropic(
 ) -> Result<AnthropicLlm, BundleError> {
     let mut adapter =
         AnthropicConfig::with_base_url(selection.model(), key.expose(), selection.endpoint());
+    adapter.set_http_version(selection.http_version());
     match config.max_tokens {
         Some(max_tokens) => adapter
             .set_max_tokens(max_tokens)
@@ -2281,6 +2285,7 @@ mod tests {
             reasoning_effort: None,
             stream_usage: true,
             headers: std::collections::BTreeMap::new(),
+            http_version: None,
         }
     }
 

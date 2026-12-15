@@ -333,11 +333,14 @@ fn local_adapter() -> (OpenAiLlm, TcpListener) {
         )
         .build()
         .expect("local client");
+    let config = config("mercury-3");
+    let h3_client = crate::http3_client(&config);
     (
         OpenAiLlm {
             client,
+            h3_client,
             bearer: None,
-            config: config("mercury-3"),
+            config,
             #[cfg(feature = "test-endpoint")]
             test_origin: None,
         },

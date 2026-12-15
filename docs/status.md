@@ -51,6 +51,15 @@ for an interface to watch, rather than one for "the interface we linked" and ano
   case, so two four-frame reads in one step are refused by the 4 MiB request cap (the second is
   asked to retry), which is conservative by design. The analysis budget is per agent process and
   does not survive a restart. See [the evidence](vision-evidence.md#read_video).
+- **HTTP/3 has only been run against a local server, and one kind of proxy is not seen.** The
+  QUIC transport is tested end to end against an in-process HTTP/3 server; no provider has been
+  sent a request over it from this repository. `http_version = "auto"` will not upgrade past a
+  proxy the environment names, or one whose port differs from the origin's, which is how a system
+  proxy setting usually looks. A system-configured proxy that listens on the origin's own port
+  (443, normally) is not told apart from the origin, and an advertisement relayed through it
+  would take the next request directly to the provider. Seven newer models (Fable 5.2, Haiku 5.5,
+  GPT-6.3 Astra, GPT-6.2 Astra and Sol, GPT-6.1 Terra, GLM-5.4) have no live image run and refuse
+  pixels; see [the evidence](vision-evidence.md).
 - **Live tool calling is replayed from a captured trace.** `live_wire.rs` replays a real
   response recorded from `api.deepseek.com` — a `bash` call whose arguments arrived a few
   characters at a time — byte for byte, in `crates/nanus-bundle/tests/data/`. That is what
@@ -107,7 +116,7 @@ for an interface to watch, rather than one for "the interface we linked" and ano
   Concurrency is not parallelism, and there is no worker pool. A step's tool calls do run
   together — cooperatively, capped by `max_parallel_tools`, and interleaved at their await
   points — but a call that blocks the thread blocks all of them.
-- **Five built-in providers, every plan they ship usable, plus named `openai-chat-completions` instances.** `deepseek`, `zai` (its API and a coding plan with a key of its own), `anthropic`, `openai` (its API and a `ChatGPT` subscription authorized over OAuth, which speaks the Responses API through an encoder of its own) and `inception` (Mercury's OpenAI-compatible chat models, text-only) all run; on the API plan, `gpt-5.6` and later models are sent to the Responses API too, chosen per request. The subscription backend refuses an output ceiling, so none is sent there, and its plan starts on `gpt-6.1-sol` at `high`. Opus/Sonnet 5.5 and Fable 5.1 request adaptive thinking; Opus/Sonnet 5.5 preserve signed blocks for unchanged-prefix replay. User-defined `[providers.<name>]` instances of type `openai-chat-completions` speak Chat Completions only, treat credentials as optional, omit `max_tokens` and `reasoning_effort` unless configured, support `stream_usage = false`, custom non-secret headers, and free-form `/model <id>`, and stay legacy-context-only with `Unknown` image/tool metadata and no managed-context support.
+- **Five built-in providers, every plan they ship usable, plus named `openai-chat-completions` instances.** `deepseek`, `zai` (its API and a coding plan with a key of its own), `anthropic`, `openai` (its API and a `ChatGPT` subscription authorized over OAuth, which speaks the Responses API through an encoder of its own) and `inception` (Mercury's OpenAI-compatible chat models, text-only) all run; on the API plan, `gpt-5.6` and later models are sent to the Responses API too, chosen per request. The subscription backend refuses an output ceiling, so none is sent there, and its plan starts on `gpt-6.2-sol` at `high`. Opus/Sonnet/Haiku 5.5 and Fable 5.2/5.1 request adaptive thinking; they preserve signed blocks for unchanged-prefix replay. User-defined `[providers.<name>]` instances of type `openai-chat-completions` speak Chat Completions only, treat credentials as optional, omit `max_tokens` and `reasoning_effort` unless configured, support `stream_usage = false`, custom non-secret headers, and free-form `/model <id>`, and stay legacy-context-only with `Unknown` image/tool metadata and no managed-context support.
 - **Embedding is a separate build boundary.** The minimal runner uses caller-owned local
   adapters. Its native Windows/macOS matrix passed both minimally and with explicit
   provider dependencies; [tested revision and run](vision-evidence.md). Stock shell/link/service

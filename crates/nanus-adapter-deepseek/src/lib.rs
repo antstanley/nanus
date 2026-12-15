@@ -130,12 +130,24 @@ fn http_client(timeouts: nanus_ports::HttpTimeouts) -> reqwest::Result<reqwest::
         .build()
 }
 
+fn http3_client(config: &DeepSeekConfig) -> nanus_http3::Http3Client {
+    let mut client = nanus_http3::Http3Client::new(config.timeouts());
+    if !config.http3_root_certificates().is_empty() {
+        client = client.with_root_certificates(config.http3_root_certificates().to_vec());
+    }
+    if let Some((host, addr)) = config.http3_resolve() {
+        client = client.with_resolve(host, addr);
+    }
+    client
+}
+
 /// A `DeepSeek` chat-completions client.
 ///
-/// The client holds one `reqwest::Client` so connections are pooled across steps,
-/// which matters for an agent loop that issues a request per step.
+/// The client holds one `reqwest::Client` and one lazy `Http3Client` so connections are
+/// pooled across steps, which matters for an agent loop that issues a request per step.
 pub struct DeepSeekLlm {
     client: reqwest::Client,
+    h3_client: nanus_http3::Http3Client,
     config: DeepSeekConfig,
 }
 
@@ -158,7 +170,12 @@ impl DeepSeekLlm {
     pub fn new(config: DeepSeekConfig) -> Result<Self, DeepSeekError> {
         let client =
             http_client(config.timeouts()).map_err(|source| DeepSeekError::client(&source))?;
-        Ok(Self { client, config })
+        let h3_client = http3_client(&config);
+        Ok(Self {
+            client,
+            h3_client,
+            config,
+        })
     }
 
     /// Builds an adapter for `model`, reading the API key from the environment.
@@ -326,6 +343,8 @@ impl DeepSeekLlm {
     fn transport(&self) -> Transport {
         Transport {
             client: self.client.clone(),
+            h3_client: self.h3_client.clone(),
+            http_version: self.config.http_version(),
             endpoint: self.endpoint(),
             api_key: self.config.api_key().to_owned(),
             // The host is resolved before the request so it survives as an owned value inside
@@ -343,10 +362,107 @@ impl DeepSeekLlm {
 #[derive(Clone)]
 struct Transport {
     client: reqwest::Client,
+    h3_client: nanus_http3::Http3Client,
+    http_version: nanus_ports::HttpVersion,
     endpoint: String,
     api_key: String,
     host: String,
     limits: Option<nanus_ports::ResponseLimits>,
+}
+
+fn build_h3_headers(api_key: &str) -> Vec<(String, String)> {
+    vec![
+        ("accept".to_owned(), "text/event-stream".to_owned()),
+        ("content-type".to_owned(), "application/json".to_owned()),
+        ("authorization".to_owned(), format!("Bearer {api_key}")),
+    ]
+}
+
+async fn dispatch_http(
+    transport: &Transport,
+    body: String,
+) -> Result<response::HttpResponse, String> {
+    match transport
+        .h3_client
+        .plan(transport.http_version, &transport.endpoint)
+    {
+        nanus_http3::DispatchPlan::Http3Only => {
+            let headers = build_h3_headers(&transport.api_key);
+            transport
+                .h3_client
+                .post_stream(&transport.endpoint, &headers, body)
+                .await
+                .map(|resp| response::HttpResponse::from_http3(resp, transport.host.clone()))
+                .map_err(|err| {
+                    DeepSeekError::transport_message(err.to_string(), &transport.host).to_string()
+                })
+        }
+        nanus_http3::DispatchPlan::Http3WithFallback { target_port } => {
+            let headers = build_h3_headers(&transport.api_key);
+            match transport
+                .h3_client
+                .post_stream_to_port(&transport.endpoint, target_port, &headers, body.clone())
+                .await
+            {
+                Ok(resp) => Ok(response::HttpResponse::from_http3(
+                    resp,
+                    transport.host.clone(),
+                )),
+                Err(err) if err.is_before_dispatch() => {
+                    if let Some(origin) = nanus_http3::Origin::from_https_url(&transport.endpoint) {
+                        transport.h3_client.alt_svc_cache().mark_failed(&origin);
+                    }
+                    tracing::debug!(
+                        endpoint = %transport.endpoint,
+                        error = %err,
+                        "http/3 connect failed before dispatch; falling back to http/2 or http/1.1"
+                    );
+                    dispatch_classic(transport, body).await
+                }
+                Err(err) => Err(
+                    DeepSeekError::transport_message(err.to_string(), &transport.host).to_string(),
+                ),
+            }
+        }
+        nanus_http3::DispatchPlan::Classic => dispatch_classic(transport, body).await,
+    }
+}
+
+async fn dispatch_classic(
+    transport: &Transport,
+    body: String,
+) -> Result<response::HttpResponse, String> {
+    let sent = transport
+        .client
+        .post(&transport.endpoint)
+        .header("accept", "text/event-stream")
+        .header("content-type", "application/json")
+        .bearer_auth(&transport.api_key)
+        .body(body)
+        .send()
+        .await;
+    match sent {
+        Ok(response) => {
+            if transport.http_version == nanus_ports::HttpVersion::Auto {
+                // The peer goes with the advertisement: one that came through a proxy is not
+                // an invitation to go around it.
+                transport.h3_client.observe_alt_svc(
+                    &transport.endpoint,
+                    response.remote_addr(),
+                    response
+                        .headers()
+                        .get_all("alt-svc")
+                        .iter()
+                        .filter_map(|value| value.to_str().ok()),
+                );
+            }
+            Ok(response::HttpResponse::from_reqwest(
+                response,
+                transport.host.clone(),
+            ))
+        }
+        Err(source) => Err(DeepSeekError::transport(&source, &transport.host).to_string()),
+    }
 }
 
 /// Sends exactly `body` over `transport`, decoding under the raw argument limits `arguments`.
@@ -358,29 +474,9 @@ fn send(
     body: String,
     arguments: nanus_ports::ToolArgumentLimits,
 ) -> LlmStream {
-    let Transport {
-        client,
-        endpoint,
-        api_key,
-        host,
-        limits,
-    } = transport;
-    let stream_host = host.clone();
-    let credential = api_key.clone();
-    let response = async move {
-        let sent = client
-            .post(&endpoint)
-            .header("accept", "text/event-stream")
-            .header("content-type", "application/json")
-            .bearer_auth(api_key)
-            .body(body)
-            .send()
-            .await;
-        match sent {
-            Ok(response) => Ok(response),
-            Err(source) => Err(DeepSeekError::transport(&source, &host).to_string()),
-        }
-    };
+    let limits = transport.limits;
+    let credential = transport.api_key.clone();
+    let response = async move { dispatch_http(&transport, body).await };
 
     // The stream resolves the request, then decodes the body it produced. A transport failure
     // becomes a single terminal `Error` event rather than a stream that ends silently, so the
@@ -396,13 +492,15 @@ fn send(
             // request puts the key in them. It is taken out here, before the sentence reaches
             // a terminal or the session log.
             let secret = credential.clone();
-            let decoded =
-                response::decode(response, stream_host.clone(), limits, arguments.clone())
-                    .map(move |event| nanus_ports::redact_failure(event, &secret));
+            let decoded = response::decode(response, limits, arguments.clone())
+                .map(move |event| nanus_ports::redact_failure(event, &secret));
             let announced: EventStream = Box::pin(head.chain(decoded));
             announced
         }
-        Err(message) => error_stream_owned(message),
+        Err(message) => {
+            let redacted = nanus_ports::redact_failure(LlmEvent::Error(message), &credential);
+            Box::pin(futures::stream::iter(vec![redacted]))
+        }
     });
     Box::pin(stream)
 }
@@ -506,5 +604,166 @@ mod tests {
             outcome,
             Err(DeepSeekError::MissingCredential { .. })
         ));
+    }
+
+    fn sse_http1_response(text: &str, extra_header: Option<&str>) -> String {
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}}}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+             data: [DONE]\n\n"
+        );
+        let extra = extra_header.map_or_else(String::new, |h| format!("{h}\r\n"));
+        format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/event-stream\r\n\
+             {extra}\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n\
+             {body}",
+            body.len()
+        )
+    }
+
+    fn collect_text(events: &[LlmEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                LlmEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn auto_policy_upgrades_to_http3_after_observing_same_origin_alt_svc() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        use nanus_domain::Message;
+        use nanus_http3::test_server::{ScriptedResponse, TestH3Server, TestHttpsServer};
+        use nanus_ports::{HttpTimeouts, HttpVersion};
+
+        let h3 = TestH3Server::spawn(vec![ScriptedResponse::sse(vec![
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"upgraded-h3\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .to_owned(),
+        ])])
+        .expect("spawn h3");
+        let alt_svc = format!(r#"Alt-Svc: h3=":{}"; ma=3600"#, h3.port());
+        let https = TestHttpsServer::spawn(vec![sse_http1_response("first-h1", Some(&alt_svc))])
+            .expect("spawn https");
+
+        let mut config = DeepSeekConfig::with_base_url(MODEL_FLASH, "sk-auto", https.url(""));
+        config.set_timeouts(HttpTimeouts::new(
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+        ));
+        config.set_http_version(HttpVersion::Auto);
+        config.set_http3_root_certificates(vec![h3.cert_der().to_vec()]);
+        config.set_http3_resolve(
+            "localhost",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        );
+
+        let cert = reqwest::Certificate::from_der(https.cert_der()).expect("https cert");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(cert)
+            .resolve("localhost", https.addr())
+            .build()
+            .expect("reqwest client");
+        let h3_client = http3_client(&config);
+        let llm = DeepSeekLlm {
+            client,
+            h3_client,
+            config,
+        };
+
+        // First request runs over HTTPS/1.1 and observes `Alt-Svc: h3=":<h3_port>"`.
+        let first: Vec<LlmEvent> = llm
+            .stream_chat(ChatRequest::new(MODEL_FLASH, vec![Message::user("one")]))
+            .collect()
+            .await;
+        assert_eq!(collect_text(&first), "first-h1");
+        assert_eq!(https.request_count(), 1);
+        assert_eq!(h3.captured_requests().len(), 0);
+
+        // Second request automatically upgrades to HTTP/3 on the advertised same-origin port.
+        let second: Vec<LlmEvent> = llm
+            .stream_chat(ChatRequest::new(MODEL_FLASH, vec![Message::user("two")]))
+            .collect()
+            .await;
+        assert_eq!(collect_text(&second), "upgraded-h3");
+        assert_eq!(https.request_count(), 1);
+        assert_eq!(h3.captured_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn http3_policy_falls_back_before_dispatch_and_remembers_failed_origin() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        use nanus_domain::Message;
+        use nanus_http3::test_server::TestHttpsServer;
+        use nanus_ports::{HttpTimeouts, HttpVersion};
+
+        let https = TestHttpsServer::spawn(vec![
+            sse_http1_response("fallback-1", None),
+            sse_http1_response("fallback-2", None),
+        ])
+        .expect("spawn https");
+
+        let mut config = DeepSeekConfig::with_base_url(MODEL_FLASH, "sk-h3-fb", https.url(""));
+        // Short connect timeout so UDP refusal/timeout falls back quickly.
+        config.set_timeouts(HttpTimeouts::new(
+            Duration::from_millis(250),
+            Duration::from_secs(2),
+        ));
+        config.set_http_version(HttpVersion::Http3);
+        config.set_http3_resolve(
+            "localhost",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        );
+
+        let cert = reqwest::Certificate::from_der(https.cert_der()).expect("https cert");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(cert)
+            .resolve("localhost", https.addr())
+            .build()
+            .expect("reqwest client");
+        let h3_client = http3_client(&config);
+        let llm = DeepSeekLlm {
+            client,
+            h3_client,
+            config,
+        };
+
+        // First request tries QUIC against the HTTPS TCP port (no UDP server), fails before
+        // dispatch, marks the origin failed, and falls back to HTTPS/1.1 transparently.
+        let first: Vec<LlmEvent> = llm
+            .stream_chat(ChatRequest::new(MODEL_FLASH, vec![Message::user("one")]))
+            .collect()
+            .await;
+        assert_eq!(collect_text(&first), "fallback-1");
+        assert_eq!(https.request_count(), 1);
+
+        let origin = nanus_http3::Origin::from_https_url(&llm.endpoint()).expect("origin");
+        assert!(llm.h3_client.alt_svc_cache().is_failed(&origin));
+        assert_eq!(
+            llm.h3_client.plan(HttpVersion::Http3, &llm.endpoint()),
+            nanus_http3::DispatchPlan::Classic
+        );
+
+        // Second request skips QUIC immediately and goes straight to HTTPS/1.1.
+        let second: Vec<LlmEvent> = llm
+            .stream_chat(ChatRequest::new(MODEL_FLASH, vec![Message::user("two")]))
+            .collect()
+            .await;
+        assert_eq!(collect_text(&second), "fallback-2");
+        assert_eq!(https.request_count(), 2);
     }
 }

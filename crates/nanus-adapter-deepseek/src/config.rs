@@ -58,6 +58,12 @@ pub struct DeepSeekConfig {
     response_limits: Option<nanus_ports::ResponseLimits>,
     /// How long a connection and a silence may last; see [`nanus_ports::HttpTimeouts`].
     timeouts: nanus_ports::HttpTimeouts,
+    /// Which HTTP transport version outbound requests use.
+    http_version: nanus_ports::HttpVersion,
+    /// Optional DER-encoded root certificates for HTTP/3 TLS verification (private CAs / tests).
+    http3_root_certificates: Vec<Vec<u8>>,
+    /// Optional DNS override for HTTP/3 connections (host, socket address).
+    http3_resolve: Option<(String, std::net::SocketAddr)>,
 }
 
 impl core::fmt::Debug for DeepSeekConfig {
@@ -71,6 +77,12 @@ impl core::fmt::Debug for DeepSeekConfig {
             .field("temperature", &self.temperature)
             .field("response_limits", &self.response_limits)
             .field("timeouts", &self.timeouts)
+            .field("http_version", &self.http_version)
+            .field(
+                "http3_root_certificates",
+                &self.http3_root_certificates.len(),
+            )
+            .field("http3_resolve", &self.http3_resolve)
             .finish()
     }
 }
@@ -86,6 +98,41 @@ impl DeepSeekConfig {
     #[must_use]
     pub const fn timeouts(&self) -> nanus_ports::HttpTimeouts {
         self.timeouts
+    }
+
+    /// Selects the HTTP transport version policy (`auto`, `http3`, or `http3_only`).
+    pub const fn set_http_version(&mut self, version: nanus_ports::HttpVersion) {
+        self.http_version = version;
+    }
+
+    /// The HTTP transport version policy: [`nanus_ports::HttpVersion::Auto`] unless chosen.
+    #[must_use]
+    pub const fn http_version(&self) -> nanus_ports::HttpVersion {
+        self.http_version
+    }
+
+    /// Configures custom DER-encoded root certificates for HTTP/3 TLS verification.
+    pub fn set_http3_root_certificates(&mut self, certs_der: Vec<Vec<u8>>) {
+        self.http3_root_certificates = certs_der;
+    }
+
+    /// Custom DER-encoded root certificates for HTTP/3, if any.
+    #[must_use]
+    pub fn http3_root_certificates(&self) -> &[Vec<u8>] {
+        &self.http3_root_certificates
+    }
+
+    /// Overrides DNS resolution for HTTP/3 connections to `host`.
+    pub fn set_http3_resolve(&mut self, host: impl Into<String>, addr: std::net::SocketAddr) {
+        self.http3_resolve = Some((host.into(), addr));
+    }
+
+    /// Configured HTTP/3 DNS override, if any.
+    #[must_use]
+    pub fn http3_resolve(&self) -> Option<(&str, std::net::SocketAddr)> {
+        self.http3_resolve
+            .as_ref()
+            .map(|(host, addr)| (host.as_str(), *addr))
     }
 
     /// Selects generic transport/decoder budgets before any request is dispatched.
@@ -110,6 +157,9 @@ impl DeepSeekConfig {
             temperature: None,
             response_limits: None,
             timeouts: nanus_ports::HttpTimeouts::default(),
+            http_version: nanus_ports::HttpVersion::default(),
+            http3_root_certificates: Vec::new(),
+            http3_resolve: None,
         }
     }
 

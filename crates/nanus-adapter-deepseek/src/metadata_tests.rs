@@ -135,7 +135,15 @@ fn local_transport(config: DeepSeekConfig) -> (DeepSeekLlm, TcpListener) {
         )
         .build()
         .expect("local client");
-    (DeepSeekLlm { client, config }, listener)
+    let h3_client = crate::http3_client(&config);
+    (
+        DeepSeekLlm {
+            client,
+            h3_client,
+            config,
+        },
+        listener,
+    )
 }
 
 async fn refused_without_contact(llm: &DeepSeekLlm, listener: &TcpListener, request: ChatRequest) {

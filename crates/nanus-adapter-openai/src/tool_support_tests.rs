@@ -66,11 +66,15 @@ fn definition(model: &str) -> ChatRequest {
 
 #[test]
 fn each_exact_api_responses_model_has_independent_tools_and_effort_support() {
-    let llm = OpenAiLlm::new(config("gpt-6-astra", Protocol::Responses)).expect("adapter");
+    let llm = OpenAiLlm::new(config("gpt-6.3-astra", Protocol::Responses)).expect("adapter");
     for model in [
+        "gpt-6.3-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "gpt-6.2-astra",
         "gpt-6-astra",
         "gpt-6.1-sol",
-        "gpt-6-luna",
         "gpt-5.6-sol",
         "gpt-5.6-terra",
         "gpt-5.6-luna",
@@ -90,7 +94,13 @@ fn each_exact_api_responses_model_has_independent_tools_and_effort_support() {
             ToolCallSupport::Unsupported
         );
     }
-    for model in ["gpt-6-astra", "gpt-6.1-sol"] {
+    for model in [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+    ] {
         assert_eq!(
             llm.tool_call_support(model, Some(ReasoningEffort::None)),
             ToolCallSupport::Unsupported
@@ -101,7 +111,13 @@ fn each_exact_api_responses_model_has_independent_tools_and_effort_support() {
 #[test]
 fn exact_chat_restrictions_and_default_vs_explicit_disabled_reasoning_are_distinct() {
     let llm = OpenAiLlm::new(config("gpt-6-luna", Protocol::ChatCompletions)).expect("adapter");
-    for model in ["gpt-6-astra", "gpt-6.1-sol"] {
+    for model in [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+    ] {
         for effort in [
             None,
             Some(ReasoningEffort::None),
@@ -113,29 +129,31 @@ fn exact_chat_restrictions_and_default_vs_explicit_disabled_reasoning_are_distin
             );
         }
     }
-    assert_eq!(
-        llm.tool_call_support("gpt-6-luna", None),
-        ToolCallSupport::Unsupported
-    );
-    for effort in Vendor::OpenAi.effort_levels("gpt-6-luna") {
-        let expected = if *effort == ReasoningEffort::None {
-            ToolCallSupport::Supported
-        } else {
+    for model in ["gpt-6.1-terra", "gpt-6-luna"] {
+        assert_eq!(
+            llm.tool_call_support(model, None),
             ToolCallSupport::Unsupported
-        };
-        assert_eq!(llm.tool_call_support("gpt-6-luna", Some(*effort)), expected);
+        );
+        for effort in Vendor::OpenAi.effort_levels(model) {
+            let expected = if *effort == ReasoningEffort::None {
+                ToolCallSupport::Supported
+            } else {
+                ToolCallSupport::Unsupported
+            };
+            assert_eq!(llm.tool_call_support(model, Some(*effort)), expected);
+        }
+        let mut disabled = config(model, Protocol::ChatCompletions);
+        disabled.set_reasoning_effort(ReasoningEffort::None);
+        let disabled = OpenAiLlm::new(disabled).expect("disabled config");
+        assert_eq!(
+            disabled.tool_call_support(model, None),
+            ToolCallSupport::Supported
+        );
+        assert_eq!(
+            disabled.tool_call_support(model, Some(ReasoningEffort::High)),
+            ToolCallSupport::Unsupported
+        );
     }
-    let mut disabled = config("gpt-6-luna", Protocol::ChatCompletions);
-    disabled.set_reasoning_effort(ReasoningEffort::None);
-    let disabled = OpenAiLlm::new(disabled).expect("disabled config");
-    assert_eq!(
-        disabled.tool_call_support("gpt-6-luna", None),
-        ToolCallSupport::Supported
-    );
-    assert_eq!(
-        disabled.tool_call_support("gpt-6-luna", Some(ReasoningEffort::High)),
-        ToolCallSupport::Unsupported
-    );
 }
 
 #[test]
@@ -189,9 +207,13 @@ fn unknown_ids_endpoints_subscription_and_vendors_inherit_no_api_evidence() {
 #[test]
 fn actual_encoders_keep_grouped_replay_and_explicit_none_without_promoting_chat_images() {
     for model in [
+        "gpt-6.3-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "gpt-6.2-astra",
         "gpt-6-astra",
         "gpt-6.1-sol",
-        "gpt-6-luna",
         "gpt-5.6-sol",
         "gpt-5.6-terra",
         "gpt-5.6-luna",
@@ -240,9 +262,11 @@ fn local_adapter(config: OpenAiConfig) -> (OpenAiLlm, TcpListener) {
         .resolve("api.openai.com", listener.local_addr().expect("address"))
         .build()
         .expect("fictional local client");
+    let h3_client = crate::http3_client(&config);
     (
         OpenAiLlm {
             client,
+            h3_client,
             bearer: None,
             config,
             #[cfg(feature = "test-endpoint")]
@@ -270,7 +294,15 @@ async fn refused(llm: &OpenAiLlm, listener: &TcpListener, request: ChatRequest) 
 
 #[tokio::test]
 async fn unsupported_definitions_calls_results_and_empty_tool_list_replay_refuse_before_tcp() {
-    for model in ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"] {
+    for model in [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+    ] {
         let (llm, listener) = local_adapter(config(model, Protocol::ChatCompletions));
         refused(&llm, &listener, definition(model)).await;
         let mut only_call = ChatRequest::new(

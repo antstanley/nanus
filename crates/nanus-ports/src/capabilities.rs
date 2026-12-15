@@ -467,6 +467,8 @@ mod tests {
         for profile in [
             ImageProfile::AnthropicOpus55HighPatch28V1,
             ImageProfile::AnthropicSonnet55HighPatch28V1,
+            ImageProfile::AnthropicFable52HighPatch28V1,
+            ImageProfile::AnthropicHaiku55HighPatch28V1,
         ] {
             for (width, height, tokens) in [(1920, 1080, 3404_u32), (2576, 1456, 6020)] {
                 let request = request(profile, &pixels(width, height), 1);
@@ -479,16 +481,30 @@ mod tests {
                 assert!(estimate_payload(caps(profile), &request, &json!({})).is_err());
             }
         }
-        let profile = ImageProfile::OpenAiAstraHighPatch32V1;
-        let good = request(profile, &pixels(1024, 1024), 1);
+        for profile in [
+            ImageProfile::OpenAiAstraHighPatch32V1,
+            ImageProfile::OpenAiAstra63HighPatch32V1,
+        ] {
+            let good = request(profile, &pixels(1024, 1024), 1);
+            assert_eq!(
+                estimate_payload(caps(profile), &good, &json!({}))
+                    .unwrap()
+                    .input_tokens,
+                1579
+            );
+            let bad = request(profile, &pixels(1025, 1), 1);
+            assert!(estimate_payload(caps(profile), &bad, &json!({})).is_err());
+        }
+        let zai = ImageProfile::ZaiGlm54Patch28V1;
+        let zai_good = request(zai, &pixels(1024, 1024), 1);
         assert_eq!(
-            estimate_payload(caps(profile), &good, &json!({}))
+            estimate_payload(caps(zai), &zai_good, &json!({}))
                 .unwrap()
                 .input_tokens,
-            1579
+            1754
         );
-        let bad = request(profile, &pixels(1025, 1), 1);
-        assert!(estimate_payload(caps(profile), &bad, &json!({})).is_err());
+        let zai_bad = request(zai, &pixels(2577, 1), 1);
+        assert!(estimate_payload(caps(zai), &zai_bad, &json!({})).is_err());
     }
 
     #[test]

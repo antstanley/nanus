@@ -105,6 +105,14 @@ impl AnthropicError {
         }
     }
 
+    /// Builds an [`AnthropicError::Transport`] from a rendered message (such as an HTTP/3 failure).
+    pub(crate) fn transport_message(message: String, host: &str) -> Self {
+        Self::Transport {
+            host: host.to_owned(),
+            message,
+        }
+    }
+
     /// Builds an [`AnthropicError::Status`].
     pub(crate) const fn status(status: u16, body: String) -> Self {
         Self::Status { status, body }

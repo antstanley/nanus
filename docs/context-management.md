@@ -554,7 +554,7 @@ Support requires the official endpoint and a known model; anything else is unsup
 | Provider | Endpoint and plan | Protocol label | Models | Support |
 |---|---|---|---|---|
 | DeepSeek | `https://api.deepseek.com` | `deepseek.chat` | `deepseek-flash`, `deepseek-v4-pro` | Supported |
-| OpenAI | API plan, `https://api.openai.com/v1`, exact Chat Completions preference | `openai.chat` | The offered models whose chat tool support is not refused (`gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`) | Supported |
+| OpenAI | API plan, `https://api.openai.com/v1`, exact Chat Completions preference | `openai.chat` | The offered models whose chat tool support is not refused (`gpt-6.1-terra`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`) | Supported |
 | OpenAI | API plan, `https://api.openai.com/v1`, automatic routing or an exact Responses preference | `openai.responses` | Every offered model | Supported |
 | OpenAI | `subscription` plan, `https://chatgpt.com/backend-api/codex`, automatic routing with the Responses fallback | `openai.responses` | Every offered model | Supported; the reservation is enforced by nanus's accounting and not sent |
 | OpenAI | `subscription` endpoint under any exact preference, or an automatic preference whose fallback is chat | — | All | Unsupported: an exact preference promises a ceiling the endpoint refuses, and the chat fallback would send one |
@@ -564,7 +564,7 @@ Support requires the official endpoint and a known model; anything else is unsup
 | z.ai | Coding Plan, gateways | — | — | Unsupported |
 | Inception | API plan, `https://api.inceptionlabs.ai/v1` | `openai.chat` | `mercury-3`, `mercury-2.5`, `mercury-2` | Supported |
 | Inception | Gateways, unknown ids | — | — | Unsupported |
-| Anthropic | `https://api.anthropic.com/v1` | `anthropic.messages` | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-1` | Supported |
+| Anthropic | `https://api.anthropic.com/v1` | `anthropic.messages` | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`, `claude-fable-5-1` | Supported |
 
 Inception's row rests on the same local preparation and reload fixtures as the other chat
 providers, including the exact body the prepared call sends. It, `DeepSeek` and the subscription

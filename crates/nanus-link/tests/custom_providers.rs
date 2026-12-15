@@ -37,6 +37,7 @@ fn instance(base_url: &str, model: &str, models: &[&str]) -> CustomProviderConfi
         reasoning_effort: None,
         stream_usage: true,
         headers: BTreeMap::new(),
+        http_version: None,
     }
 }
 

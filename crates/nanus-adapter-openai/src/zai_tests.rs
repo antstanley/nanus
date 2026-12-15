@@ -15,7 +15,13 @@ use crate::{
     ZAI_CODING_BASE_URL,
 };
 
-const MODELS: [&str; 4] = ["glm-5.3-flashx", "glm-5.3-flash", "glm-5.3", "glm-5.2"];
+const MODELS: [&str; 5] = [
+    "glm-5.4",
+    "glm-5.3-flashx",
+    "glm-5.3-flash",
+    "glm-5.3",
+    "glm-5.2",
+];
 const EFFORTS: [ReasoningEffort; 7] = [
     ReasoningEffort::None,
     ReasoningEffort::Minimal,
@@ -54,6 +60,7 @@ fn each_exact_api_model_has_independent_text_tools_and_effort_metadata() {
         assert_eq!(caps.context_window_tokens, Some(1_000_000));
         assert_eq!(caps.max_input_tokens, Some(1_000_000));
         assert_eq!(caps.max_output_tokens, Some(131_072));
+        // GLM-5.4 documents image input, which is not a live run: it is Unknown with the rest.
         assert_eq!(caps.image_profile, None);
         assert_eq!(
             caps.image_input,
@@ -295,11 +302,14 @@ fn local_adapter() -> (OpenAiLlm, TcpListener) {
         .resolve("api.z.ai", listener.local_addr().expect("address"))
         .build()
         .expect("local client");
+    let config = config("glm-5.3");
+    let h3_client = crate::http3_client(&config);
     (
         OpenAiLlm {
             client,
+            h3_client,
             bearer: None,
-            config: config("glm-5.3"),
+            config,
             #[cfg(feature = "test-endpoint")]
             test_origin: None,
         },

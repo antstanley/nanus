@@ -79,6 +79,20 @@ passed there, and the real agent ran `read_image` end to end on `gpt-6.1-sol` ov
 and Haiku 4.5 have no evidence and stay Unknown. A profile belongs to one exact model id, so a later model (`gpt-6.2-sol`,
 say) is Unknown until it has a profile and its own live run.
 
+Seven models have a candidate profile and no live run, and so stay Unknown and refuse pixels:
+`claude-fable-5-2` (`anthropic-fable52-high-patch28-v1`), `claude-haiku-5-5`
+(`anthropic-haiku55-high-patch28-v1`), `gpt-6.3-astra` (`openai-astra63-high-patch32-v1`),
+`gpt-6.2-astra` (`openai-astra62-high-patch32-v1`), `gpt-6.2-sol` (`openai-sol62-high-patch32-v1`),
+`gpt-6.1-terra` (`openai-terra61-high-patch32-v1`) and `glm-5.4` on z.ai's API endpoint
+(`zai-glm54-patch28-v1`). Each has its `#[ignore]`d test in `nanus-bundle/tests/live_vision.rs`,
+the four OpenAI models once for each endpoint. A vendor's documentation that a model reads images
+is why a profile was written, not evidence that this encoding is accepted. An attempt on
+2026-12-15 produced none: the `ChatGPT` backend answered `model_not_found` for all four OpenAI
+models on the account it was run with, and there was no usable Anthropic or z.ai credential.
+Promotion is the edit that names the model where its adapter decides image support
+(`has_live_image_evidence` for OpenAI, the profile match in `AnthropicConfig::capabilities`,
+`zai::capabilities`), made with the passing run recorded in the table above.
+
 ## `read_video`
 
 `read_video` ([the tool](features.md#read_video-optional)) was run through the real agent on
